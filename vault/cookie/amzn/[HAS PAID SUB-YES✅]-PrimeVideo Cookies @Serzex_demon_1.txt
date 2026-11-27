@@ -1,8 +1,0 @@
-.primevideo.com	TRUE	/	FALSE	1810686612	av-native-app	AppName=PVPWA-MICROSOFT_STORE|DeviceId=9CB98F175FAB4C4A8AC7A13E95A9EDFB
-.primevideo.com	TRUE	/	FALSE	1810686612	i18n-prefs	USD
-.primevideo.com	TRUE	/	FALSE	1810686612	sess-at-main-av	iMOag757XAXNZQEqBXwMm7WakX+S5Aoy/TgLc38j8ic=
-.amazon.com	TRUE	/	FALSE	1810686612	sst-main-av	Sst1|PQIAAPXfO-FzsdLm7igbeJizB5LQ48oH08nxMXkV3jkiegK9aucNza2b5WGRlYVAoQctAfkL9c83iD1UxPlUapoOMEAmYDYSerli6msInvowWkg_tQ5ZV3HTAc9CqNb-3BaWm-siO0ngeCJ-OIWVyZhBYuaHaG1-VX-9TFfGrFBy2ni53m1Wh0-pExC2M753EbGxVI4gMyh2w4_QIXHpT7dMF1xZ0nknatL2cYTCsY_MrBiX8pOj0vFbJuzs9n0jxNOd
-.amazon.com	TRUE	/	FALSE	1810686612	csm-hit	tb:47YGKNZ7MGR1DAY0Z64G+s-47YGKNZ7MGR1DAY0Z64G|1786981131769&t:1786981131769&adb:adblk_no
-.primevideo.com	TRUE	/	FALSE	1810686612	av-timezone	Europe/Lisbon
-
-----@Serzex_demon❤️----
