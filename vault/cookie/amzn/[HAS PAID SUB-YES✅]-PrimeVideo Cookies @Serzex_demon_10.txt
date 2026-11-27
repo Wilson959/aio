@@ -1,0 +1,13 @@
+.primevideo.com	TRUE	/	TRUE	1815686211	at-main-av	Atza|gQDYdWADAwEBAA7IzVx6erUZqo9urSHcn1ODEW76x6Zj7JQQa9ds2FhKmbDHQw9YtubptT9IM4SBXk2mQNUFwbbVkMgA9zTThUY02jdkl0wOhUqX7ObLsB7M9VoSsuz4ky_n2Q3V7-hSvjA2TlKqj7SE-1It0fBsbnOPrYwkBhtEWHmU0GCBx_vY0HjhQQlGKr5JL01WRaRioZOaB1J_a1r9SWTsgcOzpgWesz1tuP5eVAFOwgcEkXvGHEGjtHUZ1cElgmUCNbI_nBuOmWrDSZ6czQHs0Jnkd6B61ew5VP-rl0_tauxLoGgVSaGHLhMrZO2Mb5bHEu5h0VB1NeIxQky7zM_CHdYI4W2lZMeRss3gXFZu16f4P0A0qwpjixJJk8ZMQ6aIqq7E-Rg0tPoZPL7Cnz5Lu1SrNPbEdDY3qa_Sa1g048_9hFC_iZcTAtynyuBB3BO-xYOB
+.primevideo.com	TRUE	/	FALSE	1815687042	av-timezone	Asia/Calcutta
+.primevideo.com	TRUE	/	FALSE	1815686211	i18n-prefs	USD
+.primevideo.com	TRUE	/	FALSE	1815686211	lc-main-av	en_US
+.primevideo.com	TRUE	/	TRUE	1815686211	sess-at-main-av	zKmULbFJeeL7bsCJJKu3bwgSjaoI6WF6W/L3fbbLNTo=
+.primevideo.com	TRUE	/	TRUE	1818710271	session-id	257-8707818-3680154
+.primevideo.com	TRUE	/	TRUE	1815686211	session-id-time	2082787201l
+.primevideo.com	TRUE	/	TRUE	1815686211	session-token	ArhontNEW5Xk4z2hl1d87YPYJbFxS8cIIb6Z9L92PgvQWmrh8cyvjUl2ZT2lvwOYeLKxArhontNEWZArhontNEW/VvqkCR5ClcZhafBnRObFHGMWrpGUYY7HYeOnc/cM5y0lRiDZYCDlfTbJM4U7pglHqcksY0cHU4rwtfchNsyx8i52VP6ZO6zsk048B9Wjhe/4hTIxEKj7DRo9W6j5z+rQRnK9pLaT2A
+.primevideo.com	TRUE	/	TRUE	1815686211	ubid-main-av	257-1922440-2256063
+.primevideo.com	TRUE	/	TRUE	1815686211	x-main-av	wgyFn9ogHwr3us3GmhjLHKoqyIfAgpsDuHFCjxRVFWoKZ64tY57yLdNyddoRWHtt
+www.primevideo.com	FALSE	/	FALSE	1814390230	csm-hit	tb:REQ8TB3S7BGPGJAYM673+s-XH8WRR358FC565X6BC1T|1784150230655&t:1784150230655&adb:adblk_no
+
+----@Serzex_demon❤️----
