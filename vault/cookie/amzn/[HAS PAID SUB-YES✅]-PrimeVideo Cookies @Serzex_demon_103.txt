@@ -1,0 +1,13 @@
+.primevideo.com	TRUE	/	TRUE	1797521669	at-main-av	Atza|gQAErJbuAwEBAtuDoEDkjVW6QFtrwCEgdfZZj_bmssODM4RR0svU9pGN0axbaAZy7JYZ3n9pliyBIaj570k6aZN3BU9rb8GKhpOvO9n7A5tBgUdakqDD0Cjay5tN7E10DTXzZ3VpOp3K92YZf111EwekcII45llTk2oxocQ0CktpTdajJd1LHUeDjxli5gyM2AzEt-SORa-c1wHLtaTtLPC4aJNw15b8HjZw7rQMXUU6tpIav5y8R4by7syxNsPyx3rBXXta0pjUEeRCv-p3n07kdqbvkeNvHgaNQEXocz3NaP6ekNKVc1QMjgrG6LODt57-Yw8HOUPGzcbp_Oo8LTrPKrT42qL0wt1rMkOcOGxTvGw3SMCgtPWcZt8
+.primevideo.com	TRUE	/	FALSE	1797521689	av-timezone	Asia/Calcutta
+.primevideo.com	TRUE	/	FALSE	1797521670	i18n-prefs	USD
+.primevideo.com	TRUE	/	FALSE	1797521670	lc-main-av	en_US
+.primevideo.com	TRUE	/	TRUE	1797521669	sess-at-main-av	6jr4WRJbOlIu1v5ndqOGxtsFmxbhG1Q8SSLfhGyOArM=
+.primevideo.com	TRUE	/	TRUE	1800545673	session-id	357-1179657-1754656
+.primevideo.com	TRUE	/	TRUE	1797521670	session-id-time	2082787201l
+.primevideo.com	TRUE	/	TRUE	1797521670	session-token	"EcKKoY4jJO77LRqB95FBrnqILKJLiWiDYwmizpncQ5/UzrHlZOghmnaB/bE0tZN/Q42kzZREpK0DLi1XadPMmZnCw4fuUV/JrgBL3CNlIlOx24OGQOO715+FD591uuzDxb/z31rhPpAabmruKbhpwwbAAofgtx2MLD2IYgHHwfplnJQH6G4UeCBJwxmnQDyDqz6d2zbiV7RpaQOwiuPMQVeiUV8Da8OSFNOmzR4bkpcP2YRXJUk4G5zJZ0lMCPw73135REbaX7ZncNxhEi5OsU5G8zIABsubkd1ormNWlKZdQZh/xZglhalArhontNEWin69NtbTIYAW61N3O4IFwgjBnUQ9OdcHg7vnmUtD1SiQ=="
+.primevideo.com	TRUE	/	TRUE	1797521670	ubid-main-av	262-9475446-0050859
+.primevideo.com	TRUE	/	TRUE	1797521670	x-main-av	"7sEOGOhpKzrP6oczThBWrCbReZrFj@LZ9c9V8I3E23XIbvWiTRYM?bTG6H@WGxlV"
+www.primevideo.com	FALSE	/	FALSE	1796225676	csm-hit	tb:RAX7V5RSP2FPSWMED6F2+s-RAX7V5RSP2FPSWMED6F2|1765985676242&t:1765985676242&adb:adblk_no
+
+----@Serzex_demon❤️----
