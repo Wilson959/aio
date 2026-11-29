@@ -1,6 +1,4 @@
-# Axiom dual-vault bot v7.8 — requirements
-# Python >= 3.10 (3.14-ready, no deprecated APIs)
-#
+ Python >= 3.10
 # Core HTTP transport — httpx with http2 for fast Telegram API calls.
 httpx[http2]>=0.27
 
@@ -10,7 +8,7 @@ requests>=2.31
 # Suppress requests' InsecureRequestWarning.
 urllib3>=2.0
 
-# Proxy rotation / socks support.
+# Proxy rotation / socks support (also used by country-proxy fetcher v8.1).
 PySocks>=1.7
 
 # v7.4: Open-source QR scanner — pyzbar wraps zbar (pure open source).
@@ -19,7 +17,8 @@ pyzbar>=0.1.9
 Pillow>=10.0
 
 # v7.6: RAR archive extraction support.
-# Requires: apt install unrar (Debian/Ubuntu)
+# v8.0: works even if rarfile lib can't find tool — main.py has subprocess fallback (unrar/bsdtar/7z).
+# Requires (recommended): apt install unrar (Debian/Ubuntu) — provides the `unrar` binary the subprocess fallback uses.
 rarfile>=4.0
 
 # v7.2: cloudscraper — bypasses Cloudflare on JioHotstar QR activation.
@@ -31,12 +30,3 @@ colorama>=0.4.6
 # v7.6: Telegram speedup libraries (open source).
 cbgram>=0.1.0
 cbcrypto>=0.1.0
-
-# ── runtime notes ──────────────────────────────────────────────────────
-# No yaml, no asyncio, no distutils, no imp, no cgi.
-# v7.8: VPS auto-adoption: workers = min(cpu*12, mem_mb//25, 600)
-# v7.8: Update pool = cpu*4 for instant message dispatch
-# v7.8: Poll timeout = 15s (was 30s) for instant response
-# v7.8: Prime Cookies Hit/ folder for PrimeVideo working cookies
-# v7.8: Netflix Cookies Hit/ folder for Netflix working cookies
-# v7.8: @Serzex_demon footer stripped from Prime cookies on read
