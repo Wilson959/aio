@@ -1,4 +1,4 @@
- Python >= 3.10
+ 
 # Core HTTP transport — httpx with http2 for fast Telegram API calls.
 httpx[http2]>=0.27
 
