@@ -1,4 +1,4 @@
-cbgram>=2.0.0
-cbcrypto>=0.5.1
-rarfile>=4.1
-httpx[http2]>=0.27.0
+telethon>=1.36.0
+requests>=2.31.0
+urllib3>=2.0.0
+python-dotenv>=1.0.0
