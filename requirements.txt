@@ -1,3 +1,5 @@
+cbgram
+cbcrypto
 pyrogram
 tgcrypto
 aiohttp[speedups]
