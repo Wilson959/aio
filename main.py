@@ -13,8 +13,10 @@ import time
 import unicodedata
 import uuid
 import zipfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -156,8 +158,11 @@ STATS_LOCK = threading.Lock()
 UI_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="tg-ui")
 
 RUNTIME_STATS = {
+    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     "mode": "idle",
     "current_file": "-",
+    "accounts_checking": 0,
+    "accounts_checked_total": 0,
     "last_cpm": 0,
     "last_scan": "Never",
     "last_recheck": "Never",
@@ -170,7 +175,7 @@ RUNTIME_STATS = {
 }
 
 # ----------------------------------------------------------------------
-# Resilient HTTP Session (avoids unhandled ConnectionError)
+# Resilient HTTP Session
 # ----------------------------------------------------------------------
 def _build_http_session():
     sess = requests.Session()
@@ -257,6 +262,31 @@ def _snapshot_stats():
             **RUNTIME_STATS,
             "bucket_counts": dict(RUNTIME_STATS["bucket_counts"]),
         }
+
+def build_dashboard_payload():
+    store = read_hits_store_fresh()
+    stats = _snapshot_stats()
+    by_country = Counter()
+    by_plan = Counter()
+
+    for rec in store.values():
+        if not isinstance(rec, dict):
+            continue
+        info = rec.get("info") or {}
+        country = (decode_val(info.get("countryOfSignup")) or "??").upper()
+        _, plan_label = derive_plan(info, True)
+        by_country[country] += 1
+        by_plan[plan_label] += 1
+
+    return {
+        "status": "online",
+        "mount_path": MOUNT_PATH,
+        "threads": get_threads(),
+        "stats": stats,
+        "stored_hits": len(store),
+        "hits_by_country": [{"country": k, "count": v} for k, v in by_country.most_common()],
+        "hits_by_plan": [{"plan": k, "count": v} for k, v in by_plan.most_common()],
+    }
 
 def get_admin_ids():
     raw = (os.environ.get("ADMIN_IDS") or "").strip()
@@ -706,6 +736,9 @@ def run_random_single_check(target_path, progress_cb=None):
     start = time.time()
     lock = threading.Lock()
 
+    with STATS_LOCK:
+        RUNTIME_STATS["accounts_checking"] += total
+
     def calc_cpm():
         elapsed = max(0.001, time.time() - start)
         return int((done[0] / elapsed) * 60) if done[0] > 0 else 0
@@ -731,6 +764,7 @@ def run_random_single_check(target_path, progress_cb=None):
                     snap = dict(counts)
                     d_now = done[0]
                 _bump_stat("broken", bucket="broken")
+                _bump_stat("accounts_checked_total")
                 if progress_cb:
                     progress_cb(d_now, total, cpm, snap, task["file"])
                 continue
@@ -744,6 +778,7 @@ def run_random_single_check(target_path, progress_cb=None):
                     cpm = calc_cpm()
                     snap = dict(counts)
                     d_now = done[0]
+                _bump_stat("accounts_checked_total")
                 if progress_cb:
                     progress_cb(d_now, total, cpm, snap, task["file"])
                 continue
@@ -813,6 +848,7 @@ def run_random_single_check(target_path, progress_cb=None):
                     d_now = done[0]
                 _bump_stat("dead", bucket="dead")
 
+            _bump_stat("accounts_checked_total")
             _set_stat("last_cpm", cpm)
             if progress_cb:
                 progress_cb(d_now, total, cpm, snap, task["file"])
@@ -823,6 +859,8 @@ def run_random_single_check(target_path, progress_cb=None):
     for w in workers:
         w.join()
 
+    with STATS_LOCK:
+        RUNTIME_STATS["accounts_checking"] = max(0, RUNTIME_STATS["accounts_checking"] - total)
     final_cpm = calc_cpm()
     _set_stat("last_cpm", final_cpm)
     return {"total": total, **counts, "cpm": final_cpm}
@@ -944,6 +982,135 @@ def background_hits_rechecker_loop():
             pass
 
 # ----------------------------------------------------------------------
+# Render Web Dashboard (Fixes 502 Bad Gateway + Showcase UI)
+# ----------------------------------------------------------------------
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AIO Vault Showcase Dashboard</title>
+<style>
+  :root { --bg:#090b10; --card:#121722; --line:#222b3d; --txt:#eef3ff; --mut:#8fa0bd; --acc:#e50914; --ok:#19c37d; --warn:#f5a524; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:Inter,system-ui,-apple-system,sans-serif; }
+  body { background:radial-gradient(circle at top,#1c1020 0%,var(--bg) 52%); color:var(--txt); min-height:100vh; padding:28px; }
+  .wrap { max-width:1040px; margin:0 auto; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:24px; flex-wrap:wrap; }
+  .brand h1 { font-size:24px; letter-spacing:-0.02em; }
+  .brand p { color:var(--mut); font-size:13px; margin-top:4px; }
+  .pill { background:rgba(25,195,125,0.14); border:1px solid rgba(25,195,125,0.4); color:#7ef2be; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; }
+  .lbl { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:0.06em; }
+  .val { font-size:28px; font-weight:700; margin-top:8px; }
+  .sub { color:var(--mut); font-size:12px; margin-top:6px; }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+  .row { margin-top:12px; }
+  .row-top { display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px; }
+  .bar { height:8px; background:#1c2434; border-radius:999px; overflow:hidden; }
+  .fill { height:100%; background:linear-gradient(90deg,var(--acc),#ff5c66); border-radius:999px; }
+  .fill.plan { background:linear-gradient(90deg,#3b82f6,#19c37d); }
+  .empty { color:var(--mut); font-size:13px; margin-top:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <h1>🎬 AIO Vault Telemetry Showcase</h1>
+      <p id="meta">Mount: /var/data • Auto-refreshing every 4s</p>
+    </div>
+    <div class="pill" id="statusPill">● ONLINE</div>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Checking Now</div><div class="val" id="checking">0</div><div class="sub" id="curFile">File: -</div></div>
+    <div class="card"><div class="lbl">Accounts Checked</div><div class="val" id="checkedTotal">0</div><div class="sub" id="cpm">CPM: 0</div></div>
+    <div class="card"><div class="lbl">Stored Hits</div><div class="val" id="storedHits">0</div><div class="sub" id="threads">Threads: 12</div></div>
+    <div class="card"><div class="lbl">Buckets (F/H/D/B)</div><div class="val" id="buckets">0/0/0/0</div><div class="sub" id="mode">Mode: idle</div></div>
+  </div>
+  <div class="cols">
+    <div class="card">
+      <div class="lbl">🌍 Hits by Country</div>
+      <div id="countries"></div>
+    </div>
+    <div class="card">
+      <div class="lbl">💎 Hits by Plan</div>
+      <div id="plans"></div>
+    </div>
+  </div>
+</div>
+<script>
+function renderBars(elId, items, key, cls) {
+  const el = document.getElementById(elId);
+  if (!items || !items.length) {
+    el.innerHTML = '<div class="empty">No hits recorded yet.</div>';
+    return;
+  }
+  const max = Math.max(...items.map(x => x.count), 1);
+  el.innerHTML = items.map(x => {
+    const pct = Math.max(4, Math.round((x.count / max) * 100));
+    return `<div class="row"><div class="row-top"><span>${x[key]}</span><strong>${x.count}</strong></div><div class="bar"><div class="fill ${cls}" style="width:${pct}%"></div></div></div>`;
+  }).join('');
+}
+async function refresh() {
+  try {
+    const r = await fetch('/api/stats', { cache: 'no-store' });
+    const d = await r.json();
+    const s = d.stats || {};
+    const b = s.bucket_counts || {};
+    document.getElementById('checking').textContent = s.accounts_checking ?? 0;
+    document.getElementById('checkedTotal').textContent = s.accounts_checked_total ?? 0;
+    document.getElementById('storedHits').textContent = d.stored_hits ?? 0;
+    document.getElementById('buckets').textContent = `${b.free||0}/${b.on_hold||0}/${b.dead||0}/${b.broken||0}`;
+    document.getElementById('curFile').textContent = `File: ${s.current_file || '-'}`;
+    document.getElementById('cpm').textContent = `CPM: ${s.last_cpm ?? 0}`;
+    document.getElementById('threads').textContent = `Threads: ${d.threads ?? 12}`;
+    document.getElementById('mode').textContent = `Mode: ${s.mode || 'idle'}`;
+    document.getElementById('meta').textContent = `Mount: ${d.mount_path} • Last scan: ${s.last_scan || 'Never'}`;
+    renderBars('countries', d.hits_by_country, 'country', '');
+    renderBars('plans', d.hits_by_plan, 'plan', 'plan');
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '● RETRYING';
+  }
+}
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>
+"""
+
+class _DashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _send_bytes(self, code, content_type, body):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = (self.path or "/").split("?", 1)[0]
+        if path in ("/", "/dashboard"):
+            self._send_bytes(200, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+        elif path == "/health":
+            self._send_bytes(200, "application/json; charset=utf-8", b'{"ok":true}')
+        elif path == "/api/stats":
+            payload = json.dumps(build_dashboard_payload(), ensure_ascii=False).encode("utf-8")
+            self._send_bytes(200, "application/json; charset=utf-8", payload)
+        else:
+            self._send_bytes(404, "application/json; charset=utf-8", b'{"error":"not_found"}')
+
+def start_dashboard_server():
+    port = _env_int("PORT", 10000, minimum=1, maximum=65535)
+    server = ThreadingHTTPServer(("0.0.0.0", port), _DashboardHandler)
+    threading.Thread(target=server.serve_forever, daemon=True, name="render-http").start()
+    print(f"Dashboard server listening on 0.0.0.0:{port}")
+
+# ----------------------------------------------------------------------
 # Telegram Bot API + cbgram Upload Fallback
 # ----------------------------------------------------------------------
 def _esc(s):
@@ -1041,17 +1208,20 @@ def _ordered_hit_ids(store=None):
 
 def build_welcome_text(from_obj):
     name = _esc(_user_greeting_name(from_obj))
-    store = read_hits_store_fresh()
-    stats = _snapshot_stats()
+    dash = build_dashboard_payload()
+    stats = dash["stats"]
     pulse = random.choice(PULSE_FRAMES)
+    top_countries = ", ".join(f"{x['country']}:{x['count']}" for x in dash["hits_by_country"][:4]) or "None"
+    top_plans = ", ".join(f"{x['plan']}:{x['count']}" for x in dash["hits_by_plan"][:3]) or "None"
     return (
         f"{pulse} <b>Welcome, {name}!</b> {pulse}\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💾 <b>Hits Stored:</b> <code>{len(store)}</code>\n"
-        f"⚡ <b>Last CPM:</b> <code>{stats['last_cpm']}</code> | <b>Mode:</b> <code>{_esc(stats['mode'])}</code>\n"
+        f"⏳ <b>Checking:</b> <code>{stats['accounts_checking']}</code> | "
+        f"💾 <b>Hits:</b> <code>{dash['stored_hits']}</code>\n"
+        f"⚡ <b>CPM:</b> <code>{stats['last_cpm']}</code> | <b>Mode:</b> <code>{_esc(stats['mode'])}</code>\n"
+        f"🌍 <b>Countries:</b> <code>{_esc(top_countries)}</code>\n"
+        f"💎 <b>Plans:</b> <code>{_esc(top_plans)}</code>\n"
         f"🗂️ <b>Mount:</b> <code>{_esc(MOUNT_PATH)}</code>\n"
-        f"🔄 <b>Last Scan:</b> <code>{_esc(stats['last_scan'])}</code>\n"
-        f"🩺 <b>Last Hit Recheck:</b> <code>{_esc(stats['last_recheck'])}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "Tap <b>Accounts</b> below to browse stored hits (10/page)."
     )
@@ -1060,12 +1230,15 @@ def build_welcome_kb(user_id):
     rows = [
         [
             {"text": "🎬 Accounts (10/page)", "callback_data": "p:0"},
+            {"text": "📊 Dashboard", "callback_data": "dash"},
+        ],
+        [
             {"text": "🔄 Refresh", "callback_data": "home"},
-        ]
+        ],
     ]
     if is_admin(user_id):
         rows.append([
-            {"text": "📊 Mount Stats", "callback_data": "stats"},
+            {"text": "📈 Mount Stats", "callback_data": "stats"},
             {"text": "🧹 Clear Hits", "callback_data": "clear"},
         ])
     return {"inline_keyboard": rows}
@@ -1128,11 +1301,25 @@ def build_account_card(rec, return_page=0):
     ])
     return "\n".join(lines), {"inline_keyboard": btns}
 
+def _dashboard_text():
+    d = build_dashboard_payload()
+    s = d["stats"]
+    c_lines = "\n".join(f"• <code>{_esc(x['country'])}</code>: <b>{x['count']}</b>" for x in d["hits_by_country"][:10]) or "• None"
+    p_lines = "\n".join(f"• <b>{_esc(x['plan'])}</b>: <code>{x['count']}</code>" for x in d["hits_by_plan"][:8]) or "• None"
+    return (
+        "📊 <b>LIVE HITS DASHBOARD</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏳ Checking: <code>{s['accounts_checking']}</code> | Checked: <code>{s['accounts_checked_total']}</code>\n"
+        f"💾 Stored Hits: <code>{d['stored_hits']}</code> | ⚡ CPM: <code>{s['last_cpm']}</code>\n\n"
+        f"<b>🌍 Hits by Country</b>\n{c_lines}\n\n"
+        f"<b>💎 Hits by Plan</b>\n{p_lines}"
+    )
+
 def _stats_text():
     s = _snapshot_stats()
     bc = s["bucket_counts"]
     return (
-        "📊 <b>Mount Stats</b>\n"
+        "📈 <b>Mount Stats</b>\n"
         f"• Processed/Removed: <code>{s['files_processed']}/{s['files_removed']}</code>\n"
         f"• Hits Added/Rechecked/Removed: <code>{s['hits_added']}/{s['hits_rechecked']}/{s['hits_removed']}</code>\n"
         f"• Free/Hold/Dead/Broken: <code>{bc['free']}/{bc['on_hold']}/{bc['dead']}/{bc['broken']}</code>"
@@ -1187,7 +1374,6 @@ def _process_callback_query(token, cq):
     mid = msg.get("message_id")
     data = (cq.get("data") or "").strip()
 
-    # Always acknowledge immediately so Telegram never leaves buttons spinning
     tg_answer_cb(token, cq_id)
     if not chat_id or not mid:
         return
@@ -1195,6 +1381,8 @@ def _process_callback_query(token, cq):
     try:
         if data == "home":
             tg_edit(token, chat_id, mid, build_welcome_text(frm), reply_markup=build_welcome_kb(uid))
+        elif data == "dash":
+            tg_edit(token, chat_id, mid, _dashboard_text(), reply_markup=build_welcome_kb(uid))
         elif data.startswith("p:"):
             raw_page = data.split(":", 1)[1]
             page = int(raw_page) if raw_page.isdigit() else 0
@@ -1249,6 +1437,8 @@ def _process_message(token, msg):
 
     if text.startswith("/start"):
         tg_send(token, chat_id, build_welcome_text(frm), reply_markup=build_welcome_kb(uid))
+    elif text.startswith("/dashboard"):
+        tg_send(token, chat_id, _dashboard_text(), reply_markup=build_welcome_kb(uid))
     elif text.startswith("/hits"):
         store = read_hits_store_fresh()
         ids = _ordered_hit_ids(store)
@@ -1294,6 +1484,7 @@ def register_commands(token):
     tg_api(token, "setMyCommands", {
         "commands": [
             {"command": "start", "description": "Welcome & mount status"},
+            {"command": "dashboard", "description": "Hits by country & plan"},
             {"command": "hits", "description": "Browse stored accounts (10/page)"},
             {"command": "stats", "description": "Mount & bucket stats (Admin)"},
         ]
@@ -1301,6 +1492,7 @@ def register_commands(token):
 
 def run_bot(token):
     ensure_layout()
+    start_dashboard_server()
     register_commands(token)
     threading.Thread(target=mount_watcher_loop, args=(token,), daemon=True).start()
     threading.Thread(target=background_hits_rechecker_loop, daemon=True).start()
