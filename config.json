@@ -1,0 +1,46 @@
+{
+    "txt_fields": {
+        "name": true,
+        "email": true,
+        "max_streams": true,
+        "plan_price": true,
+        "plan": true,
+        "country": true,
+        "member_since": true,
+        "next_billing": true,
+        "extra_members": true,
+        "payment_method": true,
+        "card": false,
+        "phone": false,
+        "quality": true,
+        "hold_status": true,
+        "email_verified": false,
+        "membership_status": true,
+        "profiles": true,
+        "user_guid": false
+    },
+    "nftoken": "both",
+    "add_emojis": "webhook",
+    "notifications": {
+        "telegram": {
+            "enabled": false,
+            "bot_token": "",
+            "chat_id": "",
+            "mode": "full",
+            "plans": "premium"
+        }
+    },
+    "display": {
+        "mode": "full"
+    },
+    "retries": {
+        "error_proxy_attempts": 3,
+        "nftoken_attempts": 1
+    },
+    "performance": {
+        "request_timeout_seconds": 15,
+        "fallback_account_page": false,
+        "retry_incomplete_info": false,
+        "nftoken_for_free": false
+    }
+}
