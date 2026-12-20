@@ -1,0 +1,21 @@
+services:
+  checker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: netflix-checker
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./main.py:/app/main.py
+      - ./cookies:/app/cookies
+      - ./failed:/app/failed
+      - ./broken:/app/broken
+      - ./Results:/app/Results
+      - ./config.json:/app/config.json
+      - ./proxy.txt:/app/proxy.txt
+    mem_limit: 2g
+    cpus: "2.0"
+    stdin_open: true
+    tty: true
