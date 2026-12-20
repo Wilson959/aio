@@ -7,11 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
-COPY config.json proxy.txt ./
-COPY src/ ./src/
+COPY main.py ./
+COPY config.json* proxy.txt* ./
 
 RUN mkdir -p /app/cookies /app/failed /app/broken /app/Results
 
-CMD ["python", "-m", "src.checker"]
+CMD ["python", "main.py"]
