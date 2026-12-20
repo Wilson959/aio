@@ -11,3 +11,4 @@ psutil
 speedtest-cli
 requests
 urllib3
+rarfile
