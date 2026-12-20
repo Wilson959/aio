@@ -42,6 +42,7 @@ requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
 # ----------------------------------------------------------------------
 DEFAULT_MOUNT_PATH = "/var/data"
 DEFAULT_GROUP_CHAT_ID = -1005996223737
+DEFAULT_FQDN = "aio-0nqe.onrender.com"
 
 def _env_bool(key, default=False):
     val = (os.environ.get(key) or "").strip().lower()
@@ -60,6 +61,15 @@ def _env_int(key, default, minimum=None, maximum=None):
     if maximum is not None:
         num = min(maximum, num)
     return num
+
+def get_fqdn():
+    raw = (
+        os.environ.get("FQDN")
+        or os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+        or DEFAULT_FQDN
+    ).strip()
+    raw = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE).strip("/")
+    return raw or DEFAULT_FQDN
 
 def resolve_mount_path():
     for cand in (
@@ -82,6 +92,7 @@ def resolve_mount_path():
             continue
     return "/tmp"
 
+FQDN = get_fqdn()
 MOUNT_PATH = resolve_mount_path()
 INBOX_DIR = os.path.join(MOUNT_PATH, "inbox")
 HITS_DIR = os.path.join(MOUNT_PATH, "hits")
@@ -262,31 +273,6 @@ def _snapshot_stats():
             **RUNTIME_STATS,
             "bucket_counts": dict(RUNTIME_STATS["bucket_counts"]),
         }
-
-def build_dashboard_payload():
-    store = read_hits_store_fresh()
-    stats = _snapshot_stats()
-    by_country = Counter()
-    by_plan = Counter()
-
-    for rec in store.values():
-        if not isinstance(rec, dict):
-            continue
-        info = rec.get("info") or {}
-        country = (decode_val(info.get("countryOfSignup")) or "??").upper()
-        _, plan_label = derive_plan(info, True)
-        by_country[country] += 1
-        by_plan[plan_label] += 1
-
-    return {
-        "status": "online",
-        "mount_path": MOUNT_PATH,
-        "threads": get_threads(),
-        "stats": stats,
-        "stored_hits": len(store),
-        "hits_by_country": [{"country": k, "count": v} for k, v in by_country.most_common()],
-        "hits_by_plan": [{"plan": k, "count": v} for k, v in by_plan.most_common()],
-    }
 
 def get_admin_ids():
     raw = (os.environ.get("ADMIN_IDS") or "").strip()
@@ -982,8 +968,35 @@ def background_hits_rechecker_loop():
             pass
 
 # ----------------------------------------------------------------------
-# Render Web Dashboard (Fixes 502 Bad Gateway + Showcase UI)
+# Dashboard Payload + Render Web Server (Fixes 502 Bad Gateway)
 # ----------------------------------------------------------------------
+def build_dashboard_payload():
+    store = read_hits_store_fresh()
+    stats = _snapshot_stats()
+    by_country = Counter()
+    by_plan = Counter()
+
+    for rec in store.values():
+        if not isinstance(rec, dict):
+            continue
+        info = rec.get("info") or {}
+        country = (decode_val(info.get("countryOfSignup")) or "??").upper()
+        _, plan_label = derive_plan(info, True)
+        by_country[country] += 1
+        by_plan[plan_label] += 1
+
+    return {
+        "status": "online",
+        "fqdn": FQDN,
+        "url": f"https://{FQDN}",
+        "mount_path": MOUNT_PATH,
+        "threads": get_threads(),
+        "stats": stats,
+        "stored_hits": len(store),
+        "hits_by_country": [{"country": k, "count": v} for k, v in by_country.most_common()],
+        "hits_by_plan": [{"plan": k, "count": v} for k, v in by_plan.most_common()],
+    }
+
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -991,7 +1004,7 @@ DASHBOARD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>AIO Vault Showcase Dashboard</title>
 <style>
-  :root { --bg:#090b10; --card:#121722; --line:#222b3d; --txt:#eef3ff; --mut:#8fa0bd; --acc:#e50914; --ok:#19c37d; --warn:#f5a524; }
+  :root { --bg:#090b10; --card:#121722; --line:#222b3d; --txt:#eef3ff; --mut:#8fa0bd; --acc:#e50914; --ok:#19c37d; }
   * { box-sizing:border-box; margin:0; padding:0; font-family:Inter,system-ui,-apple-system,sans-serif; }
   body { background:radial-gradient(circle at top,#1c1020 0%,var(--bg) 52%); color:var(--txt); min-height:100vh; padding:28px; }
   .wrap { max-width:1040px; margin:0 auto; }
@@ -1018,7 +1031,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="top">
     <div class="brand">
       <h1>🎬 AIO Vault Telemetry Showcase</h1>
-      <p id="meta">Mount: /var/data • Auto-refreshing every 4s</p>
+      <p id="meta">Host: __FQDN__ • Mount: __MOUNT__ • Auto-refreshing every 4s</p>
     </div>
     <div class="pill" id="statusPill">● ONLINE</div>
   </div>
@@ -1066,7 +1079,7 @@ async function refresh() {
     document.getElementById('cpm').textContent = `CPM: ${s.last_cpm ?? 0}`;
     document.getElementById('threads').textContent = `Threads: ${d.threads ?? 12}`;
     document.getElementById('mode').textContent = `Mode: ${s.mode || 'idle'}`;
-    document.getElementById('meta').textContent = `Mount: ${d.mount_path} • Last scan: ${s.last_scan || 'Never'}`;
+    document.getElementById('meta').textContent = `Host: ${d.fqdn || '__FQDN__'} • Mount: ${d.mount_path} • Last scan: ${s.last_scan || 'Never'}`;
     renderBars('countries', d.hits_by_country, 'country', '');
     renderBars('plans', d.hits_by_plan, 'plan', 'plan');
   } catch (e) {
@@ -1095,7 +1108,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = (self.path or "/").split("?", 1)[0]
         if path in ("/", "/dashboard"):
-            self._send_bytes(200, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+            page = DASHBOARD_HTML.replace("__FQDN__", html.escape(FQDN)).replace("__MOUNT__", html.escape(MOUNT_PATH))
+            self._send_bytes(200, "text/html; charset=utf-8", page.encode("utf-8"))
         elif path == "/health":
             self._send_bytes(200, "application/json; charset=utf-8", b'{"ok":true}')
         elif path == "/api/stats":
@@ -1108,7 +1122,7 @@ def start_dashboard_server():
     port = _env_int("PORT", 10000, minimum=1, maximum=65535)
     server = ThreadingHTTPServer(("0.0.0.0", port), _DashboardHandler)
     threading.Thread(target=server.serve_forever, daemon=True, name="render-http").start()
-    print(f"Dashboard server listening on 0.0.0.0:{port}")
+    print(f"Dashboard listening on http://0.0.0.0:{port} (https://{FQDN})")
 
 # ----------------------------------------------------------------------
 # Telegram Bot API + cbgram Upload Fallback
@@ -1221,7 +1235,7 @@ def build_welcome_text(from_obj):
         f"⚡ <b>CPM:</b> <code>{stats['last_cpm']}</code> | <b>Mode:</b> <code>{_esc(stats['mode'])}</code>\n"
         f"🌍 <b>Countries:</b> <code>{_esc(top_countries)}</code>\n"
         f"💎 <b>Plans:</b> <code>{_esc(top_plans)}</code>\n"
-        f"🗂️ <b>Mount:</b> <code>{_esc(MOUNT_PATH)}</code>\n"
+        f"🌐 <b>Dashboard:</b> <code>https://{_esc(FQDN)}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "Tap <b>Accounts</b> below to browse stored hits (10/page)."
     )
@@ -1310,7 +1324,8 @@ def _dashboard_text():
         "📊 <b>LIVE HITS DASHBOARD</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"⏳ Checking: <code>{s['accounts_checking']}</code> | Checked: <code>{s['accounts_checked_total']}</code>\n"
-        f"💾 Stored Hits: <code>{d['stored_hits']}</code> | ⚡ CPM: <code>{s['last_cpm']}</code>\n\n"
+        f"💾 Stored Hits: <code>{d['stored_hits']}</code> | ⚡ CPM: <code>{s['last_cpm']}</code>\n"
+        f"🌐 URL: <code>https://{_esc(FQDN)}</code>\n\n"
         f"<b>🌍 Hits by Country</b>\n{c_lines}\n\n"
         f"<b>💎 Hits by Plan</b>\n{p_lines}"
     )
@@ -1498,7 +1513,7 @@ def run_bot(token):
     threading.Thread(target=background_hits_rechecker_loop, daemon=True).start()
 
     offset = 0
-    print(f"Render Mount UI active at {MOUNT_PATH} | threads={get_threads()}")
+    print(f"Render Mount UI active at {MOUNT_PATH} | FQDN={FQDN} | threads={get_threads()}")
     while True:
         res = tg_api(token, "getUpdates", {"offset": offset, "timeout": 30, "allowed_updates": ["message", "callback_query"]}, timeout=45)
         if not res.get("ok"):
