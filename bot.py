@@ -3020,8 +3020,8 @@ def main():
 # ======================================================================
 # TELEGRAM BOT LAYER
 # The whole original checker above is used unmodified.
-# Everything below only wraps it: takes .zip only, unzips, checks one by
-# one with a live CPM animation, stores the hits and serves them in a UI.
+# Everything below only wraps it: takes .txt/.json/.zip, unpacks archives,
+# checks one by one with a live CPM animation, stores hits, serves a UI.
 # ======================================================================
 import hashlib
 import io
@@ -3066,6 +3066,7 @@ ALLOWED_FOLDERS = [
     "Basic",
     "Mobile",
 ]
+ALLOWED_EXTS = (".txt", ".json", ".zip")
 ACC_LOCK = threading.RLock()
 JOBS_LOCK = threading.Lock()
 ACTIVE_JOBS = {}
@@ -3483,7 +3484,7 @@ def show_card(chat_id, idx, message_id=None):
     fval = st.get("fval")
     items = filtered_accounts(chat_id, ftype, fval)
     if not items:
-        text = "📭 <b>No accounts stored yet.</b>\n\nSend a <code>.zip</code> of cookie files to start checking."
+        text = "📭 <b>No accounts stored yet.</b>\n\nSend a <code>.txt</code> or <code>.zip</code> of cookie files to start checking."
         kb = {"inline_keyboard": [[{"text": "🎬 Filter by plan", "callback_data": "a|m|p"}, {"text": "🌍 Filter by country", "callback_data": "a|m|c"}]]}
         if message_id:
             edit_card(chat_id, message_id, text, kb)
@@ -3609,23 +3610,29 @@ def build_config(chat_id):
     return cfg
 
 
-def unpack_zip(raw, prefix, src_dir):
-    """Extract .txt/.json entries from a zip. Returns list of paths."""
+def unpack_upload(raw, filename, prefix, src_dir):
+    """Accept a .zip (unpacked) or a single .txt/.json. Returns list of paths."""
     files = []
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        bad = zf.testzip()
-        if bad is not None:
-            raise ValueError(f"corrupt entry: {bad}")
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            base = os.path.basename(info.filename)
-            if not base.lower().endswith((".txt", ".json")):
-                continue
-            target = os.path.join(src_dir, prefix + safe_name(base))
-            with open(target, "wb") as fh:
-                fh.write(zf.read(info))
-            files.append(target)
+    if filename.lower().endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise ValueError(f"corrupt entry: {bad}")
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                base = os.path.basename(info.filename)
+                if not base.lower().endswith((".txt", ".json")):
+                    continue
+                target = os.path.join(src_dir, prefix + safe_name(base))
+                with open(target, "wb") as fh:
+                    fh.write(zf.read(info))
+                files.append(target)
+    else:
+        target = os.path.join(src_dir, prefix + safe_name(filename))
+        with open(target, "wb") as fh:
+            fh.write(raw)
+        files.append(target)
     return files
 
 
@@ -3683,18 +3690,18 @@ def run_job(chat_id, filename, raw):
     os.makedirs(in_dir, exist_ok=True)
 
     try:
-        files = unpack_zip(raw, prefix, src_dir)
+        files = unpack_upload(raw, filename, prefix, src_dir)
     except zipfile.BadZipFile:
         send_message(chat_id, "❌ That is not a valid <code>.zip</code> archive.")
         shutil.rmtree(job_dir, ignore_errors=True)
         return
     except Exception as exc:
-        send_message(chat_id, f"❌ Could not read the archive: <code>{_escape_html(exc)}</code>")
+        send_message(chat_id, f"❌ Could not read the upload: <code>{_escape_html(exc)}</code>")
         shutil.rmtree(job_dir, ignore_errors=True)
         return
 
     if not files:
-        send_message(chat_id, "❌ The archive has no <code>.txt</code> or <code>.json</code> cookie files.")
+        send_message(chat_id, "❌ No cookie content found. Send a <code>.txt</code> cookie or a <code>.zip</code> of them.")
         shutil.rmtree(job_dir, ignore_errors=True)
         return
 
@@ -3837,8 +3844,8 @@ def welcome_text(first_name):
     return (
         f"👋 <b>Welcome, {_escape_html(first_name)}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "Drop a <code>.zip</code> of Netflix cookie files and every cookie inside "
-        "is checked one by one against the live membership endpoint.\n\n"
+        "Drop a <code>.txt</code> cookie or a <code>.zip</code> full of them and every "
+        "cookie is checked one by one against the live membership endpoint.\n\n"
         "<b>What you get</b>\n"
         "• Premium · Standard · Standard with ads · Basic · Mobile\n"
         "• NFToken login links for Phone, TV and PC\n"
@@ -3873,8 +3880,8 @@ def register_commands():
 HELP_TEXT = (
     "<b>How this works</b>\n"
     "━━━━━━━━━━━━━━━━━━\n"
-    "1. Send a <code>.zip</code> with your cookie files inside\n"
-    "2. The archive is unpacked and each cookie is checked individually\n"
+    "1. Send a <code>.txt</code> cookie, or a <code>.zip</code> with many inside\n"
+    "2. Archives are unpacked, then each cookie is checked individually\n"
     "3. A live meter shows progress and CPM\n"
     "4. Membership hits land in your browser with login links\n\n"
     "<b>Kept:</b> Premium, Standard, Standard with ads, Basic, Mobile\n"
@@ -3887,7 +3894,7 @@ HELP_TEXT = (
     "/proxy — proxy pool\n"
     "/clear — wipe store\n"
     "/help — this text\n\n"
-    "Multiple zips can run at the same time."
+    "Several uploads can run at the same time."
 )
 
 
@@ -3895,9 +3902,12 @@ HELP_TEXT = (
 # Handlers
 # ----------------------------------------------------------------------
 def handle_document(chat_id, doc):
-    name = doc.get("file_name") or "upload.zip"
-    if not name.lower().endswith(".zip"):
-        send_message(chat_id, "❌ Only <code>.zip</code> archives are accepted. Zip your cookie files and resend.")
+    name = doc.get("file_name") or "upload.txt"
+    if not name.lower().endswith(ALLOWED_EXTS):
+        send_message(
+            chat_id,
+            "❌ Only <code>.txt</code>, <code>.json</code> or <code>.zip</code> are accepted.",
+        )
         return
 
     info = tg("getFile", file_id=doc["file_id"])
