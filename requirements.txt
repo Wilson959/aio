@@ -1,3 +1,5 @@
 requests>=2.32.0,<3.0.0
 urllib3>=2.2.0,<3.0.0
 rarfile>=4.5,<5.0
+cbgram==3.1.9
+cbcrypto==0.6.1
