@@ -17,9 +17,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py .
-RUN chmod +x main.py && mkdir -p /var/data
+RUN chmod +x bot.py && mkdir -p /var/data
 
 VOLUME ["/var/data"]
 EXPOSE 8080
 
-CMD ["python", "-u", "main.py"]
+CMD ["python", "-u", "bot.py"]
