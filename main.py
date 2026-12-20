@@ -171,13 +171,76 @@ BLOCKED_PROFILE_NAMES = {
     "unknown", "null", "none", "true", "false", "primary", "member",
 }
 
-PLAN_SPECS = {
-    "premium": {"label": "Premium", "devices": 4, "quality": "4K + HDR", "badge": "👑"},
-    "standard_with_ads": {"label": "Standard with Ads", "devices": 2, "quality": "1080p", "badge": "⚡"},
-    "standard": {"label": "Standard", "devices": 2, "quality": "1080p", "badge": "💎"},
-    "basic": {"label": "Basic", "devices": 1, "quality": "720p", "badge": "🎞️"},
-    "mobile": {"label": "Mobile", "devices": 1, "quality": "480p", "badge": "📱"},
-    "free": {"label": "Free", "devices": 0, "quality": "SD", "badge": "🆓"},
+# Base plan specs (India INR defaults + cross-country device/download rules)
+BASE_PLAN_SPECS = {
+    "mobile": {
+        "label": "Mobile",
+        "price": "₹149",
+        "devices": 1,
+        "downloads": 1,
+        "quality": "480p (SD)",
+        "supported": "Phone or tablet only; no TV/laptop access or screen casting; 1 download device.",
+        "badge": "📱",
+    },
+    "basic": {
+        "label": "Basic",
+        "price": "₹199",
+        "devices": 1,
+        "downloads": 1,
+        "quality": "720p (HD)",
+        "supported": "TV, computer, phone, and tablet; 1 download device.",
+        "badge": "🎞️",
+    },
+    "standard_with_ads": {
+        "label": "Standard with Ads",
+        "price": "$8.99",
+        "devices": 2,
+        "downloads": 2,
+        "quality": "1080p (Full HD)",
+        "supported": "Ad-supported; TV, computer, phone, and tablet; 2 download devices.",
+        "badge": "⚡",
+    },
+    "standard": {
+        "label": "Standard",
+        "price": "₹499",
+        "devices": 2,
+        "downloads": 2,
+        "quality": "1080p (Full HD)",
+        "supported": "TV, computer, phone, and tablet; 2 download devices.",
+        "badge": "💎",
+    },
+    "premium": {
+        "label": "Premium",
+        "price": "₹649",
+        "devices": 4,
+        "downloads": 6,
+        "quality": "4K (Ultra HD) + HDR & Spatial Audio",
+        "supported": "TV, computer, phone, and tablet; 6 download devices.",
+        "badge": "👑",
+    },
+    "free": {
+        "label": "Free",
+        "price": "₹0",
+        "devices": 0,
+        "downloads": 0,
+        "quality": "SD",
+        "supported": "Inactive / non-member account.",
+        "badge": "🆓",
+    },
+}
+
+COUNTRY_PLAN_CATALOG = {
+    "IN": {
+        "mobile": {"price": "₹149", "devices": 1, "downloads": 1, "quality": "480p (SD)"},
+        "basic": {"price": "₹199", "devices": 1, "downloads": 1, "quality": "720p (HD)"},
+        "standard": {"price": "₹499", "devices": 2, "downloads": 2, "quality": "1080p (Full HD)"},
+        "premium": {"price": "₹649", "devices": 4, "downloads": 6, "quality": "4K (Ultra HD) + HDR & Spatial Audio"},
+    },
+    "US": {
+        "standard_with_ads": {"price": "$8.99", "devices": 2, "downloads": 2, "quality": "1080p (Full HD)"},
+        "standard": {"price": "$19.99", "devices": 2, "downloads": 2, "quality": "1080p (Full HD)"},
+        "premium": {"price": "$26.99", "devices": 4, "downloads": 6, "quality": "4K (Ultra HD) + HDR & Spatial Audio"},
+    },
 }
 
 IO_LOCK = threading.Lock()
@@ -523,7 +586,7 @@ def extract_archive_if_needed(file_path, work_root):
     return file_path
 
 # ----------------------------------------------------------------------
-# Account Parsing, Real Profile Names & Plan/Device Mapping
+# Account Parsing, Real Profile Names & Country Membership Plan Matrix
 # ----------------------------------------------------------------------
 def _match_first(text, patterns):
     for p in patterns:
@@ -561,7 +624,6 @@ def extract_profiles(text):
             seen.add(key)
             names.append(d)
 
-    # Priority 1: explicit profileName / summary profile objects
     for p in (
         r'"profileName"\s*:\s*"([^"]+)"',
         r'"summary"\s*:\s*\{[^}]{0,260}?"profileName"\s*:\s*"([^"]+)"',
@@ -576,7 +638,6 @@ def extract_profiles(text):
             for found in re.findall(p, text):
                 _add(found)
 
-    # Priority 2: fallback firstName only if no profileName found
     if not names:
         for found in re.findall(r'"firstName"\s*:\s*"([^"]+)"', text):
             _add(found)
@@ -591,28 +652,58 @@ def norm_key(s):
 
 def derive_plan(info, subscribed):
     raw = decode_val((info or {}).get("localizedPlanName"))
+    price = (decode_val((info or {}).get("planPrice")) or "").replace(",", "")
+    country = (decode_val((info or {}).get("countryOfSignup")) or "").upper()
     if not subscribed and not raw:
         return "free", "Free"
     k = norm_key(raw)
     if ("ad" in k and ("standard" in k or "supported" in k or "with_ads" in k)) or "std_ads" in k:
         return "standard_with_ads", "Standard with Ads"
+    if "mobile" in k:
+        return "mobile", "Mobile"
+    if "basic" in k:
+        return "basic", "Basic"
     if "premium" in k or "4k" in k or "uhd" in k:
         return "premium", "Premium"
     if "standard" in k:
         return "standard", "Standard"
-    if "basic" in k:
-        return "basic", "Basic"
-    if "mobile" in k:
-        return "mobile", "Mobile"
+    if country == "IN":
+        if "149" in price:
+            return "mobile", "Mobile"
+        if "199" in price:
+            return "basic", "Basic"
+        if "499" in price:
+            return "standard", "Standard"
+        if "649" in price:
+            return "premium", "Premium"
     return (k or "unknown"), (raw or "Unknown")
+
+def resolve_country_plan_spec(country_code, plan_key):
+    cc = (country_code or "").upper()
+    base = dict(BASE_PLAN_SPECS.get(plan_key) or {
+        "label": plan_key.replace("_", " ").title() if plan_key else "Unknown",
+        "price": "N/A",
+        "devices": 2,
+        "downloads": 2,
+        "quality": "1080p (Full HD)",
+        "supported": "Standard streaming & downloads.",
+        "badge": "💎",
+    })
+    override = (COUNTRY_PLAN_CATALOG.get(cc) or {}).get(plan_key)
+    if override:
+        base.update(override)
+    return base
 
 def enrich_plan_metadata(info, subscribed=True):
     info = dict(info or {})
+    country = (decode_val(info.get("countryOfSignup")) or "??").upper()
     plan_key, plan_label = derive_plan(info, subscribed)
-    spec = PLAN_SPECS.get(plan_key, {"label": plan_label, "devices": 2, "quality": "1080p", "badge": "💎"})
+    spec = resolve_country_plan_spec(country, plan_key)
 
     if not decode_val(info.get("localizedPlanName")):
         info["localizedPlanName"] = spec["label"]
+    if not decode_val(info.get("planPrice")):
+        info["planPrice"] = spec["price"]
 
     raw_streams = decode_val(info.get("maxStreams"))
     if not raw_streams or not re.search(r"\d", raw_streams):
@@ -622,9 +713,13 @@ def enrich_plan_metadata(info, subscribed=True):
     if not raw_quality or norm_key(raw_quality) in {"unknown", "none", "null"}:
         info["videoQuality"] = spec["quality"]
 
+    downloads = spec["downloads"]
     info["planKey"] = plan_key
     info["planBadge"] = spec["badge"]
-    info["deviceLimitDisplay"] = f"{info['maxStreams']} devices"
+    info["downloadDevices"] = downloads
+    info["supportedDevicesText"] = spec["supported"]
+    info["deviceLimitDisplay"] = f"{info['maxStreams']} devices · {downloads} DL"
+    info["membershipTierSummary"] = f"{country} · {info['localizedPlanName']} · {info['planPrice']}"
     return info
 
 def extract_account_info(html_text):
@@ -1015,8 +1110,7 @@ def background_hits_rechecker_loop():
                 status, info, nft = check_single_cookie(cookies, proxies)
                 _bump_stat("hits_rechecked")
                 if status == "hit":
-                    merged = enrich_plan_metadata({**(rec.get("info") or {}), **info}, subscribed=True)
-                    rec["info"] = merged
+                    rec["info"] = enrich_plan_metadata({**(rec.get("info") or {}), **info}, subscribed=True)
                     if nft:
                         rec["nftoken"] = nft
                     rec["rechecked_at"] = datetime.now(timezone.utc).isoformat()
@@ -1047,20 +1141,38 @@ def background_hits_rechecker_loop():
 # ----------------------------------------------------------------------
 # Dashboard Payload + Render Web Server (Fixes 502 Bad Gateway)
 # ----------------------------------------------------------------------
+def build_plans_catalog_payload():
+    rows = []
+    for key, spec in BASE_PLAN_SPECS.items():
+        rows.append({
+            "plan_key": key,
+            "plan": spec["label"],
+            "price": spec["price"],
+            "devices": spec["devices"],
+            "downloads": spec["downloads"],
+            "quality": spec["quality"],
+            "supported": spec["supported"],
+            "by_country": COUNTRY_PLAN_CATALOG,
+        })
+    return {"plans": rows, "country_catalog": COUNTRY_PLAN_CATALOG}
+
 def build_dashboard_payload():
     store = read_hits_store_fresh()
     stats = _snapshot_stats()
     by_country = Counter()
     by_plan = Counter()
+    matrix = Counter()
 
     for rec in store.values():
         if not isinstance(rec, dict):
             continue
         info = enrich_plan_metadata(rec.get("info") or {}, subscribed=True)
         country = (decode_val(info.get("countryOfSignup")) or "??").upper()
-        _, plan_label = derive_plan(info, True)
+        plan_key, plan_label = derive_plan(info, True)
+        spec = resolve_country_plan_spec(country, plan_key)
         by_country[country] += 1
         by_plan[plan_label] += 1
+        matrix[(country, plan_label, spec["price"], spec["devices"], spec["downloads"])] += 1
 
     return {
         "status": "online",
@@ -1072,6 +1184,17 @@ def build_dashboard_payload():
         "stored_hits": len(store),
         "hits_by_country": [{"country": k, "count": v} for k, v in by_country.most_common()],
         "hits_by_plan": [{"plan": k, "count": v} for k, v in by_plan.most_common()],
+        "country_membership_matrix": [
+            {
+                "country": c,
+                "plan": p,
+                "price": pr,
+                "devices": dev,
+                "downloads": dl,
+                "count": cnt,
+            }
+            for (c, p, pr, dev, dl), cnt in matrix.most_common()
+        ],
     }
 
 DASHBOARD_HTML = """<!doctype html>
@@ -1094,13 +1217,15 @@ DASHBOARD_HTML = """<!doctype html>
   .lbl { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:0.06em; }
   .val { font-size:28px; font-weight:700; margin-top:8px; }
   .sub { color:var(--mut); font-size:12px; margin-top:6px; }
-  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:16px; }
   .row { margin-top:12px; }
   .row-top { display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px; }
   .bar { height:8px; background:#1c2434; border-radius:999px; overflow:hidden; }
   .fill { height:100%; background:linear-gradient(90deg,var(--acc),#ff5c66); border-radius:999px; }
   .fill.plan { background:linear-gradient(90deg,#3b82f6,#19c37d); }
   .empty { color:var(--mut); font-size:13px; margin-top:12px; }
+  .matrix-item { display:flex; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; }
+  .matrix-item:last-child { border-bottom:none; }
 </style>
 </head>
 <body>
@@ -1128,6 +1253,10 @@ DASHBOARD_HTML = """<!doctype html>
       <div id="plans"></div>
     </div>
   </div>
+  <div class="card">
+    <div class="lbl">📦 Country Membership &amp; Device Tiers</div>
+    <div id="matrix"></div>
+  </div>
 </div>
 <script>
 function renderBars(elId, items, key, cls) {
@@ -1141,6 +1270,16 @@ function renderBars(elId, items, key, cls) {
     const pct = Math.max(4, Math.round((x.count / max) * 100));
     return `<div class="row"><div class="row-top"><span>${x[key]}</span><strong>${x.count}</strong></div><div class="bar"><div class="fill ${cls}" style="width:${pct}%"></div></div></div>`;
   }).join('');
+}
+function renderMatrix(items) {
+  const el = document.getElementById('matrix');
+  if (!items || !items.length) {
+    el.innerHTML = '<div class="empty">No membership tiers recorded yet.</div>';
+    return;
+  }
+  el.innerHTML = items.map(x =>
+    `<div class="matrix-item"><span>🌍 <b>${x.country}</b> · ${x.plan} (${x.price})</span><span>📺 ${x.devices} dev · ⬇️ ${x.downloads} DL · <b>${x.count}</b></span></div>`
+  ).join('');
 }
 async function refresh() {
   try {
@@ -1159,6 +1298,7 @@ async function refresh() {
     document.getElementById('meta').textContent = `Host: ${d.fqdn || '__FQDN__'} • Mount: ${d.mount_path} • Last scan: ${s.last_scan || 'Never'}`;
     renderBars('countries', d.hits_by_country, 'country', '');
     renderBars('plans', d.hits_by_plan, 'plan', 'plan');
+    renderMatrix(d.country_membership_matrix);
   } catch (e) {
     document.getElementById('statusPill').textContent = '● RETRYING';
   }
@@ -1189,6 +1329,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "text/html; charset=utf-8", page.encode("utf-8"))
         elif path == "/health":
             self._send_bytes(200, "application/json; charset=utf-8", b'{"ok":true}')
+        elif path == "/api/plans":
+            payload = json.dumps(build_plans_catalog_payload(), ensure_ascii=False).encode("utf-8")
+            self._send_bytes(200, "application/json; charset=utf-8", payload)
         elif path == "/api/stats":
             payload = json.dumps(build_dashboard_payload(), ensure_ascii=False).encode("utf-8")
             self._send_bytes(200, "application/json; charset=utf-8", payload)
@@ -1357,7 +1500,7 @@ def build_hits_kb(hit_ids, page=0, page_size=10):
         email = info.get("email") or hid
         rows.append([
             {
-                "text": f"{idx + 1}. 🌍 {country} {badge} {plan_lbl} ({devs}d) · {email[:15]}",
+                "text": f"{idx + 1}. 🌍 {country} {badge} {plan_lbl} ({devs}d) · {email[:14]}",
                 "callback_data": f"h:{idx}:{page}",
             }
         ])
@@ -1388,6 +1531,7 @@ def build_account_card(rec, return_page=0):
         f"🌍 <b>Country:</b> {_esc(info.get('countryOfSignup') or '??')}",
         f"{badge} <b>Plan:</b> {_esc(info.get('localizedPlanName') or 'Unknown')} ({_esc(info.get('planPrice') or 'N/A')})",
         f"📺 <b>Devices:</b> <code>{_esc(info.get('deviceLimitDisplay') or '2 devices')}</code> | 🎞️ <b>Quality:</b> <code>{_esc(info.get('videoQuality') or '1080p')}</code>",
+        f"📱 <b>Supported:</b> {_esc(info.get('supportedDevicesText') or 'Standard access')}",
         f"🗓️ <b>Next Billing:</b> <code>{_esc(info.get('nextBillingDate') or 'UNKNOWN')}</code>",
         f"💳 <b>Payment:</b> {_esc(info.get('paymentMethodType') or 'N/A')} {_esc(info.get('maskedCard') or '')}",
         f"⏸️ <b>On Hold:</b> {_esc(info.get('holdStatus') or 'No')}",
@@ -1528,7 +1672,7 @@ def _process_callback_query(token, cq):
                 tg_edit(token, chat_id, mid, "⚠️ Account no longer in mount store.", reply_markup=build_welcome_kb(uid))
                 return
             info = enrich_plan_metadata((rec or {}).get("info") or {}, subscribed=True)
-            tg_answer_cb(token, cq_id, f"💎 {info.get('localizedPlanName')} · {info.get('deviceLimitDisplay')} · {info.get('countryOfSignup')}", show_alert=True)
+            tg_answer_cb(token, cq_id, f"💎 {info.get('membershipTierSummary')} · {info.get('deviceLimitDisplay')}", show_alert=True)
             txt, kb = build_account_card(rec, return_page=ret_page)
             tg_edit(token, chat_id, mid, txt, reply_markup=kb)
         elif data == "stats":
