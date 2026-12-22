@@ -1,25 +1,24 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    TZ=UTC \
-    DATA_DIR=/var/data \
-    BOT_MODE=1
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libarchive-tools \
+        p7zip-full \
+        unrar-free \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends unzip tzdata ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY bot.py .
-RUN chmod +x bot.py && mkdir -p /var/data
+
+RUN mkdir -p /var/data/accounts /var/data/jobs /var/data/inbox
 
 VOLUME ["/var/data"]
-EXPOSE 8080
-
 CMD ["python", "-u", "bot.py"]
