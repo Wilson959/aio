@@ -1,24 +1,18 @@
-FROM python:3.13-slim
+FROM python:3.12-slim
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libarchive-tools \
-        p7zip-full \
-        unrar-free \
-        ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VPS_ROOT=/data/vps_checker \
+    PORT=10000
 
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+COPY config.json bot.py ./
+RUN mkdir -p /data/vps_checker/hits /data/vps_checker/Results /data/vps_checker/extracted
 
-RUN mkdir -p /var/data/accounts /var/data/jobs /var/data/inbox
+EXPOSE 10000
 
-VOLUME ["/var/data"]
-CMD ["python", "-u", "bot.py"]
+CMD ["python", "bot.py"]
