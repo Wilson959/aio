@@ -13,7 +13,7 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY nf_checker.py bot.py ./
+COPY bot.py ./
 
 RUN useradd -m -u 10001 bot \
  && mkdir -p /app/jobs \
