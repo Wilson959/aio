@@ -1,6 +1,6 @@
-requests
-urllib3
-rarfile
-cbgram
-cbcrypto
-python-dotenv
+requests>=2.31.0
+urllib3>=2.0.0
+python-telegram-bot==21.6
+python-dotenv==1.0.1
+cbgram==3.1.9
+cbcrypto==0.6.1
