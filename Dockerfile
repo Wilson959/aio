@@ -78,10 +78,16 @@ RUN set -eux; \
 
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
-RUN /opt/cbgram/.venv/bin/python -m pip install -r /app/requirements.txt
-
 COPY bot.py /app/bot.py
-RUN mkdir -p /data && chmod 0755 /app/bot.py
+
+# uv venvs have no pip; uv pip targets .venv. Source-installed cbgram stays in place,
+# only the bot's extra dependency is added on top.
+RUN set -eux; \
+    cd /opt/cbgram; \
+    uv pip install --python /opt/cbgram/.venv/bin/python PyYAML==6.0.2; \
+    uv run python -c "import yaml, cbgram, cbcrypto; print('bot deps ok')"; \
+    mkdir -p /data; \
+    chmod 0755 /app/bot.py
 
 EXPOSE 8080
 CMD ["/opt/cbgram/.venv/bin/python", "/app/bot.py"]
