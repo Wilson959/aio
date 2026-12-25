@@ -1,0 +1,16 @@
+services:
+  - type: worker
+    name: nf-cookie-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: THREADS
+        value: "30"
+      - key: NFTTOKEN_MODE
+        value: "both"
