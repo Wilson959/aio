@@ -1,18 +1,24 @@
-FROM python:3.12-slim
+FROM python:3.11-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    VPS_ROOT=/data/vps_checker \
-    PORT=10000
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
 
-COPY requirements.txt .
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY config.json bot.py ./
-RUN mkdir -p /data/vps_checker/hits /data/vps_checker/Results /data/vps_checker/extracted
+COPY nf_checker.py bot.py ./
 
-EXPOSE 10000
+RUN useradd -m -u 10001 bot \
+ && mkdir -p /app/jobs \
+ && chown -R bot:bot /app
+USER bot
 
+EXPOSE 8080
 CMD ["python", "bot.py"]
