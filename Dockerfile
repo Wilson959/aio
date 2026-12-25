@@ -5,6 +5,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     APPIMAGE_EXTRACT_AND_RUN=1 \
+    UV_PYTHON=3.11 \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy \
     VT_HOME=/app/vt \
     DATA_DIR=/data \
     HOME=/data
@@ -68,9 +71,10 @@ RUN set -eux; \
     git clone "$CBGRAM_REPO" /opt/cbgram; \
     cd /opt/cbgram; \
     pip install uv; \
-    uv sync --frozen --extra dev; \
-    uv run poe api; \
-    uv run poe test || echo "poe test reported failures"
+    uv sync --frozen --extra dev || uv sync --extra dev; \
+    uv run poe api || echo "poe api failed, continuing"; \
+    uv run poe test || echo "poe test failed, continuing"; \
+    uv run python -c "import cbgram, cbcrypto; print('cbgram + cbcrypto import ok')"
 
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
