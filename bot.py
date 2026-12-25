@@ -19,9 +19,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,12 +31,31 @@ from pathlib import Path
 
 import yaml
 
-from cbgram import Client, filters, idle
-from cbgram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
+from cbgram import Client, filters
+
+try:
+    from cbgram import idle as _idle
+except ImportError:  # pragma: no cover
+    _idle = None
+
+try:
+    from cbgram.types import BotCommand
+except ImportError:  # pragma: no cover
+    BotCommand = None
+
+from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 # --------------------------------------------------------------------------- #
 # config
 # --------------------------------------------------------------------------- #
+
+WARNINGS: list[str] = []
+
+
+def _warn(msg: str) -> None:
+    WARNINGS.append(msg)
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
 
 def _env(name: str, default: str | None = None, required: bool = False) -> str:
     val = os.environ.get(name, default)
@@ -43,16 +64,37 @@ def _env(name: str, default: str | None = None, required: bool = False) -> str:
     return val or ""
 
 
-API_ID = int(_env("API_ID", required=True))
+try:
+    API_ID = int(_env("API_ID", required=True))
+except ValueError:
+    sys.exit("API_ID must be numeric")
+
 API_HASH = _env("API_HASH", required=True)
 BOT_TOKEN = _env("BOT_TOKEN", required=True)
 
 APP_HOME = Path(__file__).resolve().parent
 VT_HOME = Path(_env("VT_HOME", str(APP_HOME / "vt")))
-DATA_DIR = Path(_env("DATA_DIR", "/data"))
-VT_PY = Path(_env("VT_PY", str(VT_HOME / ".venv" / "bin" / "python")))
 VT_ENTRY = VT_HOME / "vt.py"
 VT_BIN = VT_HOME / "binaries"
+
+
+def _data_dir() -> Path:
+    preferred = Path(_env("DATA_DIR", "/data"))
+    for candidate in (preferred, Path("/tmp/vtdata")):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".probe"
+            probe.write_text("x")
+            probe.unlink()
+            if candidate != preferred:
+                _warn(f"{preferred} is not writable, using {candidate}")
+            return candidate
+        except OSError:
+            continue
+    sys.exit("no writable data directory")
+
+
+DATA_DIR = _data_dir()
 
 SESSION_DIR = DATA_DIR / "sessions"
 COOKIE_ROOT = DATA_DIR / "Cookies"
@@ -66,11 +108,13 @@ KEY_DB = DATA_DIR / "key_store.db"
 
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", _env("ALLOWED_USERS")) if x.isdigit()}
 
-UPLOAD_LIMIT = 1900 * 1024 * 1024      # bot API hard cap is 2000 MiB
-EDIT_EVERY = 2.5                       # seconds between status edits
-SPEED_WINDOW = 15.0                    # seconds of samples used for the rate
+UPLOAD_LIMIT = 1900 * 1024 * 1024
+EDIT_EVERY = 2.5
+SPEED_WINDOW = 15.0
 TAIL_LINES = 7
 MAX_CHAT = 3800
+
+VT_PY = Path(_env("VT_PY", str(VT_HOME / ".venv" / "bin" / "python")))
 
 app = Client(
     "vtpr",
@@ -78,7 +122,6 @@ app = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     workdir=str(SESSION_DIR),
-    in_memory=False,
 )
 
 # --------------------------------------------------------------------------- #
@@ -110,7 +153,7 @@ def resolve_service(raw: str) -> str | None:
     if key in SERVICES:
         return SERVICES[key]
     for name in CANONICAL:
-        if name.lower().startswith(key) and key:
+        if key and name.lower().startswith(key):
             return name
     return None
 
@@ -145,20 +188,9 @@ def parse_size(token: str) -> float:
     m = re.match(r"([\d.]+)\s*([KMGT]?i?B)", token.strip(), re.I)
     if not m:
         return 0.0
-    val = float(m.group(1))
     mult = {"B": 1, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4,
             "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4}
-    return val * mult.get(m.group(2).upper(), 1)
-
-
-def parse_eta(token: str) -> float:
-    token = token.strip().lower()
-    if not token:
-        return 0.0
-    total = 0.0
-    for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", token):
-        total += float(val) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
-    return total
+    return float(m.group(1)) * mult.get(m.group(2).upper(), 1)
 
 
 def allowed(user_id: int) -> bool:
@@ -208,24 +240,37 @@ def bootstrap() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     if not VT_ENTRY.is_file():
-        sys.exit(f"VT-PR not found at {VT_HOME} (expected {VT_ENTRY})")
+        _warn(f"VT-PR entry not found at {VT_ENTRY}; downloads will fail")
+        return
+    if not VT_PY.is_file():
+        _warn(f"VT venv python not found at {VT_PY}; downloads will fail")
 
     repo_cfg = VT_HOME / "vinetrimmer" / "vinetrimmer.yml"
     if not USER_CONFIG.exists() and repo_cfg.is_file() and not repo_cfg.is_symlink():
         shutil.copy2(repo_cfg, USER_CONFIG)
 
-    _relink(VT_HOME / "Downloads", DOWNLOAD_DIR, True)
-    _relink(VT_HOME / "Temp", TEMP_DIR, True)
-    _relink(VT_HOME / "vinetrimmer" / "Cookies", COOKIE_ROOT, True)
-    _relink(VT_HOME / "vinetrimmer" / "Cache", CACHE_DIR, True)
-    _relink(VT_HOME / "vinetrimmer" / "Logs", LOG_DIR, True)
-    _relink(VT_HOME / "vinetrimmer" / "key_store.db", KEY_DB, False)
-    _relink(VT_HOME / "vinetrimmer" / "vinetrimmer.yml", USER_CONFIG, False)
+    links = [
+        (VT_HOME / "Downloads", DOWNLOAD_DIR, True),
+        (VT_HOME / "Temp", TEMP_DIR, True),
+        (VT_HOME / "vinetrimmer" / "Cookies", COOKIE_ROOT, True),
+        (VT_HOME / "vinetrimmer" / "Cache", CACHE_DIR, True),
+        (VT_HOME / "vinetrimmer" / "Logs", LOG_DIR, True),
+        (VT_HOME / "vinetrimmer" / "key_store.db", KEY_DB, False),
+        (VT_HOME / "vinetrimmer" / "vinetrimmer.yml", USER_CONFIG, False),
+    ]
+    for link, target, is_dir in links:
+        try:
+            _relink(link, target, is_dir)
+        except OSError as exc:
+            _warn(f"could not link {link} -> {target}: {exc}")
 
 
 def load_config() -> dict:
-    with USER_CONFIG.open(encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
+    try:
+        with USER_CONFIG.open(encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
 
 
 def save_config(cfg: dict) -> None:
@@ -277,14 +322,6 @@ class Job:
             return 0.0
         return max(0, self.total - self.done) / speed
 
-    def overall_eta(self) -> float:
-        dl = self.eta() if self.phase == "download" else 0.0
-        if self.phase in ("upload", "download"):
-            ul_speed = self.upload_speed or 8 * 1024 * 1024
-            pending = max(0, self.total - self.done)
-            return dl + (pending / ul_speed if self.phase == "upload" else self.total / ul_speed if self.total else 0)
-        return 0.0
-
 
 JOBS: dict[str, Job] = {}
 QUEUE: asyncio.Queue[Job] = asyncio.Queue()
@@ -294,15 +331,21 @@ PENDING: dict[int, tuple[str, str]] = {}
 def render(job: Job) -> str:
     speed = job.rate()
     pct = (job.done / job.total * 100) if job.total else 0.0
+    if job.phase == "upload":
+        eta = (job.total - job.done) / job.upload_speed if job.upload_speed else 0
+        rate_line = f"⚡ up {fmt_size(job.upload_speed)}/s"
+    else:
+        eta = job.eta()
+        rate_line = f"⚡ {fmt_size(speed)}/s"
+
     lines = [
         f"🎬 <b>{html.escape(job.title)}</b>",
         f"<code>{job.id}</code> · phase: <b>{job.phase}</b>",
         "",
         f"<code>{bar(pct)}</code> {pct:5.1f}%",
         f"{fmt_size(job.done)} / {fmt_size(job.total) if job.total else '?'}",
-        f"⚡ {fmt_size(speed)}/s" if job.phase != "upload" else f"⚡ up {fmt_size(job.upload_speed)}/s",
-        f"⏳ eta {fmt_time(job.eta() if job.phase != 'upload' else (job.total - job.done) / job.upload_speed if job.upload_speed else 0)}"
-        f" · total {fmt_time(job.overall_eta())}",
+        rate_line,
+        f"⏳ eta {fmt_time(eta)}",
     ]
     if job.files:
         lines.append(f"📦 {job.sent}/{len(job.files)} parts sent")
@@ -329,8 +372,13 @@ async def pump_status(job: Job) -> None:
 # --------------------------------------------------------------------------- #
 
 RE_TRACK_SIZE = re.compile(r"\((\d+(?:\.\d+)?)\s*([KMGT]i?B)\)")
-RE_ARIA = re.compile(r"SIZE:([\d.]+[KMG]?i?B)?/([\d.]+[KMG]?i?B)\((\d+)%\)(?:.*?DL:([\d.]+[KMG]?i?B))?(?:.*?ETA:([\dhms]+))?")
-RE_M3U8 = re.compile(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*([KMG]B)\b.*?([\d.]+)\s*([KMG]B)/s(?:.*?(\d+:\d+:\d+))?")
+RE_ARIA = re.compile(
+    r"SIZE:([\d.]+[KMG]?i?B)?/([\d.]+[KMG]?i?B)\((\d+)%\)"
+    r"(?:.*?DL:([\d.]+[KMG]?i?B))?(?:.*?ETA:([\dhms]+))?"
+)
+RE_M3U8 = re.compile(
+    r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*([KMG]B)\b.*?([\d.]+)\s*([KMG]B)/s(?:.*?(\d+:\d+:\d+))?"
+)
 RE_MUX = re.compile(r"Progress:\s*(\d+)%")
 RE_TQDM = re.compile(r"(\d+)%\|.*?\|\s*([\d.]+\w+)/([\d.]+\w+).*?([\d.]+\w+/s)")
 
@@ -357,15 +405,13 @@ def consume(job: Job, line: str) -> None:
     if not clean:
         return
 
-    if clean.startswith("Downloading:") or "Downloading:" in clean:
+    if "Downloading:" in clean:
         job.phase = "download"
     elif clean.startswith("Muxing tracks"):
         job.phase = "mux"
         job.total, job.done = 100, 0
     elif "Decrypting" in clean:
         job.phase = "decrypt"
-    elif clean.startswith(" + Muxed"):
-        job.phase = "done"
 
     if "├─" in clean:
         m = RE_TRACK_SIZE.search(clean)
@@ -390,10 +436,25 @@ def consume(job: Job, line: str) -> None:
         job.tail.append(clean[:220])
 
 
+async def notify(chat_id: int, text: str) -> int | None:
+    with contextlib.suppress(Exception):
+        msg = await app.send_message(chat_id, text)
+        return msg.id
+    return None
+
+
 async def run_job(job: Job) -> None:
     job.phase = "starting"
-    job.status_id = await notify(job.chat_id, f"🚀 starting <code>{job.id}</code>\n<code>{html.escape(' '.join(job.args))}</code>")
+    job.status_id = await notify(
+        job.chat_id, f"🚀 starting <code>{job.id}</code>\n<code>{html.escape(' '.join(job.args))}</code>"
+    )
     asyncio.create_task(pump_status(job))
+
+    if not VT_ENTRY.is_file() or not VT_PY.is_file():
+        job.phase = "failed"
+        job.tail.append(f"VT missing: {VT_ENTRY} / {VT_PY}")
+        await finish(job)
+        return
 
     env = os.environ.copy()
     env.update(HOME=str(DATA_DIR), PYTHONUNBUFFERED="1", TERM="dumb", CBGRAM_RUST_CORE="1")
@@ -473,9 +534,8 @@ async def deliver(job: Job) -> None:
         size = path.stat().st_size
         job.done, job.total = 0, size
         mark = time.time()
-        base = 0
 
-        async def progress(current: int, total: int, _i=index, _m=mark, _b=base) -> None:
+        async def progress(current: int, total: int, _m=mark) -> None:
             job.done, job.total = current, total
             elapsed = time.time() - _m
             job.upload_speed = current / elapsed if elapsed > 0.4 else 0.0
@@ -492,10 +552,9 @@ async def deliver(job: Job) -> None:
 
 
 async def finish(job: Job) -> None:
-    text = render(job)
     if job.status_id:
         with contextlib.suppress(Exception):
-            await app.edit_message_text(job.chat_id, job.status_id, text)
+            await app.edit_message_text(job.chat_id, job.status_id, render(job))
     JOBS.pop(job.id, None)
     job.proc = None
 
@@ -513,13 +572,6 @@ async def worker() -> None:
                 await finish(job)
         finally:
             QUEUE.task_done()
-
-
-async def notify(chat_id: int, text: str) -> int | None:
-    with contextlib.suppress(Exception):
-        msg = await app.send_message(chat_id, text)
-        return msg.id
-    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -571,22 +623,22 @@ def service_keyboard() -> InlineKeyboardMarkup:
 # commands
 # --------------------------------------------------------------------------- #
 
-COMMANDS = [
-    BotCommand("start", "overview and status"),
-    BotCommand("help", "full usage"),
-    BotCommand("dl", "download: /dl <vt args> <SERVICE> <id>"),
-    BotCommand("list", "list tracks only: /list <vt args> <SERVICE> <id>"),
-    BotCommand("keys", "fetch keys only"),
-    BotCommand("cookie", "upload cookies for a service"),
-    BotCommand("cookies", "show stored cookie sets"),
-    BotCommand("delcookie", "delete stored cookies"),
-    BotCommand("cfg", "show VT config"),
-    BotCommand("set", "set a config value"),
-    BotCommand("jobs", "running and queued jobs"),
-    BotCommand("cancel", "cancel a job"),
-    BotCommand("files", "list finished downloads"),
-    BotCommand("send", "re-send a finished file"),
-    BotCommand("id", "your telegram id"),
+COMMAND_SPECS = [
+    ("start", "overview and status"),
+    ("help", "full usage"),
+    ("dl", "download: /dl <vt args> <SERVICE> <id>"),
+    ("list", "list tracks only"),
+    ("keys", "fetch keys only"),
+    ("cookie", "upload cookies for a service"),
+    ("cookies", "show stored cookie sets"),
+    ("delcookie", "delete stored cookies"),
+    ("cfg", "show VT config"),
+    ("set", "set a config value"),
+    ("jobs", "running and queued jobs"),
+    ("cancel", "cancel a job"),
+    ("files", "list finished downloads"),
+    ("send", "re-send a finished file"),
+    ("id", "your telegram id"),
 ]
 
 
@@ -666,10 +718,10 @@ async def cmd_cookie(client, message):
 @app.on_message(filters.command("cookies") & filters.private)
 @guard
 async def cmd_cookies(client, message):
-    rows = []
-    for path in sorted(COOKIE_ROOT.rglob("*.txt")):
-        size = path.stat().st_size
-        rows.append(f"<code>{html.escape(path.parent.name)}/{html.escape(path.stem)}</code> · {fmt_size(size)}")
+    rows = [
+        f"<code>{html.escape(p.parent.name)}/{html.escape(p.stem)}</code> · {fmt_size(p.stat().st_size)}"
+        for p in sorted(COOKIE_ROOT.rglob("*.txt"))
+    ]
     await message.reply_text("\n".join(rows) if rows else "no cookies stored yet — /cookie")
 
 
@@ -685,8 +737,9 @@ async def cmd_delcookie(client, message):
         await message.reply_text("unknown service")
         return
     target = COOKIE_ROOT / service.lower()
+    paths = (target / f"{parts[1]}.txt",) if len(parts) > 1 else tuple(target.glob("*.txt"))
     removed = 0
-    for path in (target / f"{parts[1]}.txt",) if len(parts) > 1 else tuple(target.glob("*.txt")):
+    for path in paths:
         if path.is_file():
             path.unlink()
             removed += 1
@@ -712,7 +765,7 @@ async def on_document(client, message):
         return
 
     name = message.document.file_name or "cookies.txt"
-    if not name.lower().endswith(".txt") and not name.lower().endswith(".json"):
+    if not name.lower().endswith((".txt", ".json")):
         await message.reply_text("expected a .txt cookies export")
         return
 
@@ -739,7 +792,8 @@ async def on_document(client, message):
 @guard
 async def cmd_download(client, message):
     command = message.command[0].lower()
-    raw = message.text.split(None, 1)[1] if len(message.text.split(None, 1)) > 1 else ""
+    split = message.text.split(None, 1)
+    raw = split[1] if len(split) > 1 else ""
     if not raw.strip():
         await message.reply_text("usage: /dl [-q 1080] SERVICE ID")
         return
@@ -754,7 +808,11 @@ async def cmd_download(client, message):
         args.append("--keys")
 
     service = next((resolve_service(a) for a in args if resolve_service(a)), None)
-    job = Job(chat_id=message.chat.id, args=args, title=f"{command.upper()} {service or '?'} · {' '.join(args)}")
+    job = Job(
+        chat_id=message.chat.id,
+        args=args,
+        title=f"{command.upper()} {service or '?'} · {' '.join(args)}",
+    )
     await QUEUE.put(job)
     await message.reply_text(
         f"queued <code>{job.id}</code> (position {QUEUE.qsize()})\n<code>{html.escape(' '.join(args))}</code>"
@@ -767,8 +825,10 @@ async def cmd_jobs(client, message):
     if not JOBS:
         await message.reply_text(f"queue {QUEUE.qsize()} · nothing running")
         return
-    lines = [f"<code>{j.id}</code> {j.phase} {j.done * 100 // (j.total or 1)}% · {html.escape(j.title)}"
-             for j in JOBS.values()]
+    lines = [
+        f"<code>{j.id}</code> {j.phase} {j.done * 100 // (j.total or 1)}% · {html.escape(j.title)}"
+        for j in JOBS.values()
+    ]
     await message.reply_text("\n".join(lines))
 
 
@@ -788,16 +848,19 @@ async def cmd_cancel(client, message):
     await message.reply_text(f"cancelled {len(targets)} job(s)")
 
 
+def recent_files(limit: int = 15) -> list[Path]:
+    files = sorted(DOWNLOAD_DIR.rglob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [p for p in files if p.is_file()][:limit]
+
+
 @app.on_message(filters.command("files") & filters.private)
 @guard
 async def cmd_files(client, message):
-    files = sorted(DOWNLOAD_DIR.rglob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    files = [p for p in files if p.is_file()][:15]
+    files = recent_files()
     if not files:
         await message.reply_text("downloads are empty")
         return
-    lines = [f"<code>{i}</code> {html.escape(p.name)} · {fmt_size(p.stat().st_size)}"
-             for i, p in enumerate(files, 1)]
+    lines = [f"<code>{i}</code> {html.escape(p.name)} · {fmt_size(p.stat().st_size)}" for i, p in enumerate(files, 1)]
     await message.reply_text("\n".join(lines) + "\n\n/send <code>&lt;n&gt;</code>")
 
 
@@ -805,16 +868,15 @@ async def cmd_files(client, message):
 @guard
 async def cmd_send(client, message):
     parts = message.text.split()[1:]
-    files = sorted(DOWNLOAD_DIR.rglob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    files = [p for p in files if p.is_file()][:15]
+    files = recent_files()
     if not parts or not parts[0].isdigit() or not 1 <= int(parts[0]) <= len(files):
         await message.reply_text("usage: /send <n> from /files")
         return
     path = files[int(parts[0]) - 1]
     job = Job(chat_id=message.chat.id, args=[], title=f"resend {path.name}", files=[path])
+    JOBS[job.id] = job
     job.status_id = await notify(message.chat.id, f"uploading {html.escape(path.name)}")
     asyncio.create_task(pump_status(job))
-    JOBS[job.id] = job
     await deliver(job)
     job.phase = "done"
     await finish(job)
@@ -846,9 +908,8 @@ async def on_callback(client, query):
     data = query.data or ""
     if data.startswith("ck:"):
         PENDING[query.from_user.id] = (data[3:], "default")
-        await query.message.edit_text(
-            f"send the <code>cookies.txt</code> for <b>{data[3:]}</b>"
-        )
+        with contextlib.suppress(Exception):
+            await query.message.edit_text(f"send the <code>cookies.txt</code> for <b>{data[3:]}</b>")
     elif data == "ui:cookies":
         await query.message.reply_text("pick the service:", reply_markup=service_keyboard())
     elif data == "ui:jobs":
@@ -878,21 +939,79 @@ def start_health() -> None:
         def log_message(self, *args):
             pass
 
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    except OSError as exc:
+        _warn(f"health server could not bind :{port} ({exc})")
+        return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"health endpoint on :{port}", flush=True)
+
+
+async def register_commands() -> None:
+    if not BotCommand:
+        _warn("BotCommand not exported by cbgram.types, skipping command registration")
+        return
+    try:
+        await app.set_bot_commands([BotCommand(cmd, desc) for cmd, desc in COMMAND_SPECS])
+        print("bot commands registered", flush=True)
+        return
+    except Exception as exc:  # noqa: BLE001
+        _warn(f"set_bot_commands failed ({exc}), trying raw")
+
+    try:
+        from cbgram import raw
+
+        await app.invoke(
+            raw.functions.bots.SetBotCommands(
+                scope=raw.types.BotCommandScopeDefault(),
+                lang_code="",
+                commands=[raw.types.BotCommand(command=c, description=d) for c, d in COMMAND_SPECS],
+            )
+        )
+        print("bot commands registered via raw invoke", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        _warn(f"raw command registration failed: {exc}")
+
+
+async def idle_forever() -> None:
+    if _idle is not None:
+        await _idle()
+        return
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, stop.set)
+    await stop.wait()
 
 
 async def main() -> None:
-    bootstrap()
     start_health()
+    bootstrap()
+
+    for warning in WARNINGS:
+        print(f"startup warning: {warning}", flush=True)
+    print(
+        f"config: data={DATA_DIR} vt={VT_HOME} py={VT_PY} "
+        f"allowed={'all' if not ALLOWED else len(ALLOWED)}",
+        flush=True,
+    )
+
     asyncio.create_task(worker())
     async with app:
         with contextlib.suppress(Exception):
-            await app.set_bot_commands(COMMANDS)
-        me = await app.get_me()
-        print(f"bot up as @{me.username}", flush=True)
-        await idle()
+            me = await app.get_me()
+            print(f"bot up as @{me.username}", flush=True)
+        await register_commands()
+        await idle_forever()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        sys.exit(1)
