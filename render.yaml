@@ -1,16 +1,28 @@
 services:
-  - type: worker
-    name: nf-cookie-bot
+  - type: web
+    name: vtpr-bot
     runtime: docker
+    region: singapore
+    plan: starter            # disks need a paid plan
     dockerfilePath: ./Dockerfile
-    plan: starter
+    healthCheckPath: /
     autoDeploy: true
+    disk:
+      name: vtdata
+      mountPath: /data
+      sizeGB: 20
     envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
       - key: BOT_TOKEN
         sync: false
-      - key: ALLOWED_USER_IDS
+      - key: ALLOWED_USERS
         sync: false
-      - key: THREADS
-        value: "30"
-      - key: NFTTOKEN_MODE
-        value: "both"
+      - key: DATA_DIR
+        value: /data
+      - key: VT_HOME
+        value: /app/vt
+      - key: CBGRAM_RUST_CORE
+        value: "1"
