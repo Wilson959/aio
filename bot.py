@@ -3,7 +3,7 @@
 Netflix Cookie Checker — Telegram bot (single-file build).
 
 Structure:
-  [ imports ]  [ ORIGINAL CHECKER SOURCE, UNMODIFIED ]  [ BOT LAYER ]  [ entrypoint ]
+  [ bot imports ]  [ ORIGINAL CHECKER SOURCE, UNMODIFIED ]  [ BOT LAYER ]  [ entrypoint ]
 
 The only edit to the source is that its trailing
     if __name__ == "__main__": main()
@@ -2470,6 +2470,9 @@ def render_fancy_dashboard(counts, plan_counts, plan_labels, cookies_left, cooki
     error_color = "\033[91m"
     unknown_color = "\033[93m"
 
+    def pad(text, width=86):
+        return " " * max(0, width - len(text))
+
     processed = cookies_total - cookies_left
     percent = (processed / cookies_total) * 100 if cookies_total else 0
     progress_bar_length = 50
@@ -2488,6 +2491,23 @@ def render_fancy_dashboard(counts, plan_counts, plan_labels, cookies_left, cooki
                 remaining_seconds = (cookies_left / cpm_display) * 60
                 remaining_display = str(timedelta(seconds=int(remaining_seconds)))
 
+    # Precomputed rows: no f-string nesting, so every Python 3.8+ parses this.
+    processed_txt = f"{processed:,} / {cookies_total:,} checked"
+    cpm_txt = f"CPM      : {cpm_display}"
+    elapsed_txt = f"ELAPSED  : {elapsed_display}"
+    remaining_txt = f"REMAINING: {remaining_display}"
+    total_hits = counts.get("hits", 0) + counts.get("free", 0)
+    total_hits_txt = f"TOTAL HITS    : {total_hits:,}"
+    active_subs = counts.get("hits", 0) - counts.get("on_hold", 0)
+    active_txt = f"⏰ Active Subs : {active_subs:,}"
+    bad_txt = f"BAD ACCOUNTS  : {counts.get('bad', 0):,}"
+    errors_txt = f"ERRORS        : {counts.get('errors', 0):,}"
+    unknown_count = counts.get("unknown", 0)
+    unknown_txt = f"UNKNOWN       : {unknown_count:,}"
+    threads_txt = f"THREADS : {num_threads}"
+    pid = os.getpid()
+    pid_txt = f"PID     : {pid}"
+
     top_line = border_color + "╔" + "═" * 98 + "╗" + "\033[0m"
     bottom_line = border_color + "╚" + "═" * 98 + "╝" + "\033[0m"
     lines = []
@@ -2499,22 +2519,21 @@ def render_fancy_dashboard(counts, plan_counts, plan_labels, cookies_left, cooki
     lines.append(border_color + "║ ┌" + "─" * 96 + "┐ ║" + "\033[0m")
     lines.append(border_color + "║ │ 📊 PROGRESS" + " " * 86 + "│ ║" + "\033[0m")
     lines.append(border_color + f"║ │ {progress_color}{bar}{value_color}  {percent:.0f}%{' ' * (86 - len(bar) - 5)}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ {value_color}{processed:,}{label_color} / {value_color}{cookies_total:,}{label_color} checked{' ' * (86 - len(f'{processed:,} / {cookies_total:,} checked'))}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{processed:,}{label_color} / {value_color}{cookies_total:,}{label_color} checked{pad(processed_txt)}│ ║" + "\033[0m")
     lines.append(border_color + "║ └" + "─" * 96 + "┘ ║" + "\033[0m")
 
     # Performance box
     lines.append(border_color + "║ ┌" + "─" * 96 + "┐ ║" + "\033[0m")
     lines.append(border_color + "║ │ 🚀 PERFORMANCE" + " " * 83 + "│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ CPM      : {value_color}{cpm_display}{label_color}{' ' * (86 - len(f'CPM      : {cpm_display}'))}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ ELAPSED  : {value_color}{elapsed_display}{label_color}{' ' * (86 - len(f'ELAPSED  : {elapsed_display}'))}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ REMAINING: {value_color}{remaining_display}{label_color}{' ' * (86 - len(f'REMAINING: {remaining_display}'))}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{cpm_txt}{label_color}{pad(cpm_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{elapsed_txt}{label_color}{pad(elapsed_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{remaining_txt}{label_color}{pad(remaining_txt)}│ ║" + "\033[0m")
     lines.append(border_color + "║ └" + "─" * 96 + "┘ ║" + "\033[0m")
 
     # Hits & Bad box
     lines.append(border_color + "║ ┌" + "─" * 96 + "┐ ║" + "\033[0m")
     lines.append(border_color + "║ │ 💎 HITS & BAD" + " " * 84 + "│ ║" + "\033[0m")
-    total_hits = counts.get("hits", 0) + counts.get("free", 0)
-    lines.append(border_color + f"║ │ TOTAL HITS    : {value_color}{total_hits:,}{label_color}{' ' * (86 - len(f'TOTAL HITS    : {total_hits:,}'))}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{total_hits_txt}{label_color}{pad(total_hits_txt)}│ ║" + "\033[0m")
     plan_order = ["premium", "standard", "standard_with_ads", "basic", "mobile", "free"]
     plan_colors = {
         "premium": premium_color,
@@ -2529,28 +2548,26 @@ def render_fancy_dashboard(counts, plan_counts, plan_labels, cookies_left, cooki
             count_val = plan_counts[plan_key]
             label_plan = plan_labels.get(plan_key, plan_key.capitalize())
             color = plan_colors.get(plan_key, value_color)
-            lines.append(border_color + f"║ │ ├─ {label_plan:<12}: {color}{count_val:,}{label_color}{' ' * (86 - len(f'├─ {label_plan:<12}: {count_val:,}'))}│ ║" + "\033[0m")
-    active_subs = counts.get("hits", 0) - counts.get("on_hold", 0)
-    lines.append(border_color + f"║ │ ⏰ Active Subs : {active_color}{active_subs:,}{label_color}{' ' * (86 - len(f'⏰ Active Subs : {active_subs:,}'))}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ BAD ACCOUNTS  : {bad_color}{counts.get('bad', 0):,}{label_color}{' ' * (86 - len(f'BAD ACCOUNTS  : {counts.get('bad', 0):,}'))}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ ERRORS        : {error_color}{counts.get('errors', 0):,}{label_color}{' ' * (86 - len(f'ERRORS        : {counts.get('errors', 0):,}'))}│ ║" + "\033[0m")
-    unknown_count = counts.get("unknown", 0)
-    lines.append(border_color + f"║ │ UNKNOWN       : {unknown_color}{unknown_count:,}{label_color}{' ' * (86 - len(f'UNKNOWN       : {unknown_count:,}'))}│ ║" + "\033[0m")
+            plan_txt = f"├─ {label_plan:<12}: {count_val:,}"
+            lines.append(border_color + f"║ │ {color}{plan_txt}{label_color}{pad(plan_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {active_color}{active_txt}{label_color}{pad(active_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {bad_color}{bad_txt}{label_color}{pad(bad_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {error_color}{errors_txt}{label_color}{pad(errors_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {unknown_color}{unknown_txt}{label_color}{pad(unknown_txt)}│ ║" + "\033[0m")
     lines.append(border_color + "║ └" + "─" * 96 + "┘ ║" + "\033[0m")
 
     # Last Hit box
     if last_hit_info:
         lines.append(border_color + "║ ┌" + "─" * 96 + "┐ ║" + "\033[0m")
         display_hit = last_hit_info[:94] + ".." if len(last_hit_info) > 96 else last_hit_info
-        lines.append(border_color + f"║ │ 🔥 LAST HIT{value_color} {display_hit}{label_color}{' ' * (86 - len(display_hit))}│ ║" + "\033[0m")
+        lines.append(border_color + f"║ │ 🔥 LAST HIT{value_color} {display_hit}{label_color}{pad(display_hit)}│ ║" + "\033[0m")
         lines.append(border_color + "║ └" + "─" * 96 + "┘ ║" + "\033[0m")
 
     # System box
     lines.append(border_color + "║ ┌" + "─" * 96 + "┐ ║" + "\033[0m")
     lines.append(border_color + "║ │ ⚙️ SYSTEM" + " " * 89 + "│ ║" + "\033[0m")
-    pid = os.getpid()
-    lines.append(border_color + f"║ │ THREADS : {value_color}{num_threads}{label_color}{' ' * (86 - len(f'THREADS : {num_threads}'))}│ ║" + "\033[0m")
-    lines.append(border_color + f"║ │ PID     : {value_color}{pid}{label_color}{' ' * (86 - len(f'PID     : {pid}'))}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{threads_txt}{label_color}{pad(threads_txt)}│ ║" + "\033[0m")
+    lines.append(border_color + f"║ │ {value_color}{pid_txt}{label_color}{pad(pid_txt)}│ ║" + "\033[0m")
     lines.append(border_color + "║ └" + "─" * 96 + "┘ ║" + "\033[0m")
     lines.append(bottom_line)
     clear_screen()
@@ -3077,7 +3094,8 @@ JOB_TTL_HOURS = float(os.getenv("JOB_TTL_HOURS", "6") or 6)
 DISPLAY_MODE = os.getenv("DISPLAY_MODE", "log").strip().lower()
 NFT_MODE = os.getenv("NFTOKEN_MODE", "both").strip().lower()
 JOBS_DIR = os.getenv("JOBS_DIR", "jobs").strip() or "jobs"
-PORT = os.getenv("PORT")
+PORT = os.getenv("PORT") or "8080"
+MAX_RESTARTS = int(os.getenv("MAX_RESTARTS", "50") or 50)
 
 COOKIE_EXTS = (".txt", ".json")
 PROXY_NAMES = {"proxy.txt", "proxies.txt", "proxy_list.txt"}
@@ -3101,9 +3119,22 @@ APP = None
 LOOP = None
 BASE_CONFIG = None
 WORKER = None
+WORKER_STARTED = False
+STARTED_AT = time.time()
 JOB_QUEUE = queue.Queue()
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+
+
+def _log_uncaught(exc_type, exc, tb):
+    log.critical("UNCAUGHT EXCEPTION", exc_info=(exc_type, exc, tb))
+
+
+sys.excepthook = _log_uncaught
+threading.excepthook = lambda args: log.critical(
+    "THREAD CRASH in %s", getattr(args.thread, "name", "?"),
+    exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+)
 
 
 def esc(text) -> str:
@@ -3527,26 +3558,47 @@ async def on_document(update, ctx) -> None:
 
 
 async def post_init(app) -> None:
-    global APP, LOOP, BASE_CONFIG, WORKER
+    global APP, LOOP, BASE_CONFIG, WORKER, WORKER_STARTED
     APP = app
     LOOP = asyncio.get_running_loop()
+    log.info("post_init: python=%s ptb=%s", sys.version.split()[0], __import__("telegram").__version__)
+
     BASE_CONFIG = load_config()[0]
     os.makedirs(JOBS_DIR, exist_ok=True)
 
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
-    log.info("commands registered")
+    me = await app.bot.get_me()
+    log.info("authorised as @%s (id=%s)", me.username, me.id)
 
-    WORKER = threading.Thread(target=worker_loop, name="nf-worker", daemon=True)
-    WORKER.start()
-    threading.Thread(target=janitor_loop, name="nf-janitor", daemon=True).start()
+    if not WORKER_STARTED:
+        WORKER = threading.Thread(target=worker_loop, name="nf-worker", daemon=True)
+        WORKER.start()
+        threading.Thread(target=janitor_loop, name="nf-janitor", daemon=True).start()
+        WORKER_STARTED = True
+        log.info("worker + janitor started")
+    else:
+        log.info("worker already running, reused")
 
 
 def start_health_server() -> None:
-    if not PORT:
-        return
-
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.rstrip("/") in ("/healthz", "/health"):
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "uptime_s": int(time.time() - STARTED_AT),
+                        "queue": JOB_QUEUE.qsize(),
+                        "jobs": len(JOBS),
+                        "worker_alive": bool(WORKER and WORKER.is_alive()),
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
@@ -3556,24 +3608,46 @@ def start_health_server() -> None:
             pass
 
     def serve():
-        HTTPServer(("0.0.0.0", int(PORT)), Handler).serve_forever()
+        try:
+            HTTPServer(("0.0.0.0", int(PORT)), Handler).serve_forever()
+        except Exception as exc:
+            log.error("health server failed on :%s — %s", PORT, exc)
 
     threading.Thread(target=serve, name="health", daemon=True).start()
-    log.info("health server on :%s", PORT)
+    log.info("health server on :%s (/healthz)", PORT)
 
 
-def bot_main() -> None:
+def preflight() -> None:
     if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN is not set")
-    if not ALLOWED_USER_IDS:
-        log.warning("ALLOWED_USER_IDS empty — bot is open to everyone")
+        raise SystemExit(
+            "BOT_TOKEN is empty. Set it in the service Environment (Render) or .env (local)."
+        )
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", BOT_TOKEN):
+        raise SystemExit(
+            f"BOT_TOKEN looks malformed (len={len(BOT_TOKEN)}). "
+            "Copy the whole string from @BotFather, no quotes, no spaces."
+        )
+    try:
+        me = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getMe", timeout=15
+        ).json()
+    except Exception as exc:
+        raise SystemExit(f"getMe request failed: {exc}")
+    if not me.get("ok"):
+        raise SystemExit(f"getMe rejected the token: {me.get('description')}")
+    log.info("preflight ok — token belongs to @%s", me["result"]["username"])
 
-    start_health_server()
+
+def build_app():
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .post_init(post_init)
         .concurrent_updates(True)
+        .read_timeout(30)
+        .write_timeout(30)
+        .connect_timeout(15)
+        .pool_timeout(5)
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
@@ -3583,9 +3657,35 @@ def bot_main() -> None:
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
+    return app
 
-    log.info("polling started (threads=%s)", THREADS)
-    app.run_polling(allowed_updates=["message"], drop_pending_updates=True)
+
+def bot_main() -> None:
+    log.info("boot: python=%s cwd=%s threads=%s", sys.version.split()[0], os.getcwd(), THREADS)
+    preflight()
+    if not ALLOWED_USER_IDS:
+        log.warning("ALLOWED_USER_IDS empty — bot is open to everyone")
+
+    start_health_server()
+
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            app = build_app()
+            log.info("polling started (attempt %s)", attempt)
+            app.run_polling(allowed_updates=["message"], drop_pending_updates=True)
+            log.info("polling stopped cleanly")
+            return
+        except KeyboardInterrupt:
+            log.info("interrupted")
+            return
+        except Exception:
+            log.exception("polling crashed (attempt %s/%s)", attempt, MAX_RESTARTS)
+            if attempt >= MAX_RESTARTS:
+                log.critical("giving up after %s attempts", attempt)
+                raise
+            time.sleep(min(60, 5 * attempt))
 
 
 if __name__ == "__main__":
