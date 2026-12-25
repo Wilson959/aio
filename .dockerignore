@@ -1,0 +1,10 @@
+.env
+jobs/
+Results/
+cookies/
+failed/
+broken/
+__pycache__/
+*.pyc
+.git/
+config.json
