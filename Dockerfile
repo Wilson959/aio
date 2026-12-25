@@ -4,6 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
+    APPIMAGE_EXTRACT_AND_RUN=1 \
     VT_HOME=/app/vt \
     DATA_DIR=/data \
     HOME=/data
@@ -12,9 +13,8 @@ ARG VT_REPO=https://github.com/n0stal6ic/VT-PR.git
 ARG VT_REF=main
 ARG CBGRAM_REPO=https://github.com/abhiadi23/cbgram.git
 
-# toolchain first, on its own, so a later bad name can't roll it back
+# toolchain
 RUN set -eux; \
-    cat /etc/os-release; \
     apt-get update; \
     apt-get install -y --no-install-recommends --fix-missing \
         git curl ca-certificates tzdata \
@@ -25,25 +25,23 @@ RUN set -eux; \
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends --fix-missing \
-        ffmpeg aria2 p7zip-full mediainfo libfuse2; \
-    rm -rf /var/lib/apt/lists/*; \
+        ffmpeg aria2 p7zip-full mediainfo; \
     command -v ffmpeg; command -v aria2c; command -v 7z; \
-    ldconfig -p | grep -q libmediainfo
-
-# mkvmerge: prefer the Debian package, fall back to the bundled AppImage
-RUN set -eux; \
-    if ! apt-get install -y --no-install-recommends mkvtoolnix; then \
-        echo "mkvtoolnix package unavailable, using bundled AppImage"; \
-    fi; \
-    rm -rf /var/lib/apt/lists/*; \
-    if ! command -v mkvmerge >/dev/null 2>&1; then \
-        apt-get update && apt-get install -y --no-install-recommends libfuse2 && rm -rf /var/lib/apt/lists/*; \
-        install -m 0755 /app/vt/binaries/mkvtoolnix.AppImage /usr/local/bin/mkvmerge; \
-    fi; \
-    mkvmerge --version | head -n 1
+    ldconfig -p | grep -q libmediainfo; \
+    rm -rf /var/lib/apt/lists/*
 
 # ---- VT-PR, cloned untouched ------------------------------------------------
 RUN git clone --depth 1 --branch "$VT_REF" "$VT_REPO" /app/vt
+
+# mkvmerge: Debian package first, bundled AppImage as fallback (now that it exists)
+RUN set -eux; \
+    if ! apt-get update || ! apt-get install -y --no-install-recommends mkvtoolnix; then \
+        echo "mkvtoolnix package unavailable, falling back to bundled AppImage"; \
+        apt-get install -y --no-install-recommends libfuse2 || true; \
+        install -m 0755 /app/vt/binaries/mkvtoolnix.AppImage /usr/local/bin/mkvmerge; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkvmerge --version | head -n 1
 
 # binaries/ must hold every external tool: vinetrimmer sets PATH to ./binaries
 RUN set -eux; \
