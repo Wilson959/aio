@@ -57,6 +57,22 @@ def _warn(msg: str) -> None:
     print(f"warning: {msg}", file=sys.stderr, flush=True)
 
 
+def _load_dotenv() -> None:
+    """Optional .env next to bot.py or on the persistent disk; real env wins."""
+    for path in (Path(__file__).resolve().parent / ".env", Path("/data/.env")):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+_load_dotenv()
+
+
 def _env(name: str, default: str | None = None, required: bool = False) -> str:
     val = os.environ.get(name, default)
     if required and not val:
@@ -64,13 +80,37 @@ def _env(name: str, default: str | None = None, required: bool = False) -> str:
     return val or ""
 
 
-try:
-    API_ID = int(_env("API_ID", required=True))
-except ValueError:
-    sys.exit("API_ID must be numeric")
+def _pick(*names: str) -> str:
+    for name in names:
+        value = os.environ.get(name)
+        if value and value.strip():
+            return value.strip()
+    return ""
 
-API_HASH = _env("API_HASH", required=True)
-BOT_TOKEN = _env("BOT_TOKEN", required=True)
+
+API_ID_RAW = _pick("API_ID", "TELEGRAM_API_ID")
+API_HASH = _pick("API_HASH", "TELEGRAM_API_HASH")
+BOT_TOKEN = _pick("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TG_BOT_TOKEN")
+
+_MISSING = [
+    label
+    for label, value in (("API_ID", API_ID_RAW), ("API_HASH", API_HASH), ("BOT_TOKEN", BOT_TOKEN))
+    if not value
+]
+if _MISSING:
+    sys.exit(
+        "missing required env var(s): "
+        + ", ".join(_MISSING)
+        + "\n"
+        "  API_ID / API_HASH -> https://my.telegram.org/apps (API development tools)\n"
+        "  BOT_TOKEN         -> @BotFather -> /newbot or /token\n"
+        "  set them on the host: Render dashboard -> Environment, or /data/.env"
+    )
+
+try:
+    API_ID = int(API_ID_RAW)
+except ValueError:
+    sys.exit(f"API_ID must be numeric, got {API_ID_RAW!r}")
 
 APP_HOME = Path(__file__).resolve().parent
 VT_HOME = Path(_env("VT_HOME", str(APP_HOME / "vt")))
@@ -992,6 +1032,8 @@ async def main() -> None:
 
     for warning in WARNINGS:
         print(f"startup warning: {warning}", flush=True)
+    if not ALLOWED:
+        _warn("ALLOWED_USERS is unset, anyone who finds the bot can use it")
     print(
         f"config: data={DATA_DIR} vt={VT_HOME} py={VT_PY} "
         f"allowed={'all' if not ALLOWED else len(ALLOWED)}",
