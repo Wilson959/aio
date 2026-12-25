@@ -14,16 +14,24 @@ byte-for-byte as delivered.
 # ---------------- extra imports for the bot layer ----------------
 import asyncio
 import logging
+import sqlite3
 import time
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from dotenv import load_dotenv
-from telegram import BotCommand, LinkPreviewOptions, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -3094,8 +3102,12 @@ JOB_TTL_HOURS = float(os.getenv("JOB_TTL_HOURS", "6") or 6)
 DISPLAY_MODE = os.getenv("DISPLAY_MODE", "log").strip().lower()
 NFT_MODE = os.getenv("NFTOKEN_MODE", "both").strip().lower()
 JOBS_DIR = os.getenv("JOBS_DIR", "jobs").strip() or "jobs"
+STORE_DIR = os.getenv("STORE_DIR", "store").strip() or "store"
+HITS_PAGE_SIZE = max(3, min(20, int(os.getenv("HITS_PAGE_SIZE", "8") or 8)))
 PORT = os.getenv("PORT") or "8080"
 MAX_RESTARTS = int(os.getenv("MAX_RESTARTS", "50") or 50)
+
+DB_PATH = os.path.join(STORE_DIR, "hits.db")
 
 COOKIE_EXTS = (".txt", ".json")
 PROXY_NAMES = {"proxy.txt", "proxies.txt", "proxy_list.txt"}
@@ -3103,6 +3115,7 @@ PROXY_NAMES = {"proxy.txt", "proxies.txt", "proxy_list.txt"}
 COMMANDS = [
     ("start", "Welcome message"),
     ("help", "How to use this bot"),
+    ("hits", "Browse stored hits by plan or country"),
     ("status", "Queue and job status"),
     ("cancel", "Drop your queued job"),
     ("id", "Show your Telegram user ID"),
@@ -3184,8 +3197,127 @@ def send_document(chat_id: int, path: str, caption: str = "") -> bool:
         return False
 
 
+# ----------------------------------------------------------------------
+# Hit store (SQLite + files on disk)
+# ----------------------------------------------------------------------
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def db_one(sql, args=()):
+    try:
+        with db() as conn:
+            return conn.execute(sql, args).fetchone()
+    except Exception as exc:
+        log.warning("db_one failed: %s", exc)
+        return None
+
+
+def db_all(sql, args=()):
+    try:
+        with db() as conn:
+            return conn.execute(sql, args).fetchall()
+    except Exception as exc:
+        log.warning("db_all failed: %s", exc)
+        return []
+
+
+def init_store():
+    os.makedirs(STORE_DIR, exist_ok=True)
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT,
+                user_id INTEGER,
+                plan TEXT,
+                country TEXT,
+                email TEXT,
+                path TEXT,
+                size INTEGER,
+                has_nft INTEGER DEFAULT 0,
+                created REAL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_plan ON hits(plan)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_country ON hits(country)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hits_created ON hits(created)")
+
+
+def slugify(value: str, fallback: str = "unknown") -> str:
+    cleaned = re.sub(r"[^\w.\- ]+", "_", str(value or "")).strip().replace(" ", "_")
+    return cleaned[:60] or fallback
+
+
+def ingest_hits(job_dir: str, job_id: str, user_id: int) -> int:
+    """Copy every produced hit into the store and index it. Returns count."""
+    results_root = os.path.join(job_dir, "Results")
+    if not os.path.isdir(results_root):
+        return 0
+
+    stored = 0
+    for entry in os.listdir(results_root):
+        if not entry.startswith("Cookies_Method_"):
+            continue
+        method_dir = os.path.join(results_root, entry)
+        for cur, _dirs, files in os.walk(method_dir):
+            plan = os.path.relpath(cur, method_dir)
+            if plan in (".", ""):
+                plan = "Unknown"
+            for name in files:
+                if not name.lower().endswith(".txt"):
+                    continue
+                src = os.path.join(cur, name)
+                stem = os.path.splitext(name)[0]
+                country_raw, _, email = stem.partition("_")
+                country = (country_raw or "Unknown").strip() or "Unknown"
+                plan_dir = os.path.join(STORE_DIR, slugify(plan))
+                country_dir = os.path.join(plan_dir, slugify(country))
+                os.makedirs(country_dir, exist_ok=True)
+                fname = f"{uuid.uuid4().hex[:10]}_{slugify(name, 'hit.txt')}"
+                dest = os.path.join(country_dir, fname)
+                try:
+                    shutil.copy2(src, dest)
+                except Exception:
+                    continue
+                has_nft = 0
+                try:
+                    with open(dest, "r", encoding="utf-8", errors="ignore") as fh:
+                        has_nft = 1 if "nftoken=" in fh.read(6000).lower() else 0
+                except Exception:
+                    pass
+                try:
+                    with db() as conn:
+                        conn.execute(
+                            "INSERT INTO hits (job_id, user_id, plan, country, email, path, size, has_nft, created)"
+                            " VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                job_id,
+                                user_id,
+                                plan,
+                                country,
+                                email or "unknown",
+                                dest,
+                                os.path.getsize(dest),
+                                has_nft,
+                                time.time(),
+                            ),
+                        )
+                    stored += 1
+                except Exception as exc:
+                    log.warning("store insert failed: %s", exc)
+    return stored
+
+
+# ----------------------------------------------------------------------
+# Extraction
+# ----------------------------------------------------------------------
 def safe_extract(zip_path: str, dest: str) -> int:
-    """Extract with zip-slip + size/count guards. Returns file count."""
+    """Extract with zip-slip + size/count guards. Tolerates odd entry names."""
     dest_real = os.path.realpath(dest)
     written = 0
     budget = MAX_UNZIP_MB * 1024 * 1024
@@ -3194,52 +3326,63 @@ def safe_extract(zip_path: str, dest: str) -> int:
         if len(members) > MAX_ARCHIVE_FILES:
             raise ValueError(f"archive has {len(members)} files, limit {MAX_ARCHIVE_FILES}")
         for member in members:
-            target = os.path.realpath(os.path.join(dest, member.filename))
+            name = member.filename.replace("\\", "/").lstrip("/")
+            if not name or name.startswith("__MACOSX/"):
+                continue
+            target = os.path.realpath(os.path.join(dest, name))
             if not (target == dest_real or target.startswith(dest_real + os.sep)):
                 continue
             budget -= member.file_size
             if budget < 0:
                 raise ValueError(f"archive exceeds {MAX_UNZIP_MB} MB uncompressed")
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with zf.open(member) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
-            written += 1
+            try:
+                with zf.open(member) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                written += 1
+            except Exception as exc:
+                log.warning("skip entry %s: %s", member.filename, exc)
     return written
 
 
+def collect_cookie_files(raw_dir: str, input_dir: str) -> int:
+    """Move every cookie file from anywhere under raw_dir into input_dir, flat."""
+    found = 0
+    for cur, _dirs, files in os.walk(raw_dir):
+        for name in files:
+            if not name.lower().endswith(COOKIE_EXTS):
+                continue
+            src = os.path.join(cur, name)
+            dst = os.path.join(input_dir, name)
+            base, ext = os.path.splitext(name)
+            n = 1
+            while os.path.exists(dst):
+                dst = os.path.join(input_dir, f"{base}_{n}{ext}")
+                n += 1
+            try:
+                shutil.move(src, dst)
+                found += 1
+            except Exception as exc:
+                log.warning("move failed %s: %s", src, exc)
+    return found
+
+
 def hoist_proxies(root: str, job_dir: str) -> None:
-    """Pull any proxy.txt found anywhere in the tree up to the job root."""
     for cur, _dirs, files in os.walk(root):
         for name in files:
             if name.lower() in PROXY_NAMES:
                 src = os.path.join(cur, name)
                 dst = os.path.join(job_dir, "proxy.txt")
-                if not os.path.exists(dst):
-                    shutil.move(src, dst)
-                else:
-                    with open(src, "r", encoding="utf-8", errors="ignore") as a, \
-                         open(dst, "a", encoding="utf-8") as b:
-                        b.write("\n" + a.read())
-                    os.remove(src)
-
-
-def flatten(root: str) -> None:
-    """The core scans a folder non-recursively: flatten the tree."""
-    for cur, _dirs, files in os.walk(root):
-        for name in files:
-            src = os.path.join(cur, name)
-            if os.path.dirname(src) == root:
-                continue
-            dst = os.path.join(root, name)
-            base, ext = os.path.splitext(name)
-            n = 1
-            while os.path.exists(dst):
-                dst = os.path.join(root, f"{base}_{n}{ext}")
-                n += 1
-            shutil.move(src, dst)
-    for cur, _dirs, _files in os.walk(root, topdown=False):
-        if cur != root and not os.listdir(cur):
-            os.rmdir(cur)
+                try:
+                    if not os.path.exists(dst):
+                        shutil.move(src, dst)
+                    else:
+                        with open(src, "r", encoding="utf-8", errors="ignore") as a, \
+                             open(dst, "a", encoding="utf-8") as b:
+                            b.write("\n" + a.read())
+                        os.remove(src)
+                except Exception:
+                    pass
 
 
 def zip_dir(src: str, dest: str) -> None:
@@ -3251,7 +3394,6 @@ def zip_dir(src: str, dest: str) -> None:
 
 
 def build_config(chat_id: int) -> dict:
-    """Per-job config: core notifier points at this chat, NF links on."""
     cfg = copy.deepcopy(BASE_CONFIG)
     cfg.setdefault("notifications", {}).setdefault("telegram", {})
     tg = cfg["notifications"]["telegram"]
@@ -3273,10 +3415,15 @@ def build_config(chat_id: int) -> dict:
     return cfg
 
 
+# ----------------------------------------------------------------------
+# Job runner
+# ----------------------------------------------------------------------
 def run_job(job: dict) -> None:
     job_id = job["id"]
     chat_id = job["chat_id"]
+    user_id = job["user_id"]
     job_dir = os.path.join(JOBS_DIR, job_id)
+    raw_dir = os.path.join(job_dir, "raw")
     input_dir = os.path.join(job_dir, "input")
     os.makedirs(input_dir, exist_ok=True)
 
@@ -3291,22 +3438,36 @@ def run_job(job: dict) -> None:
         upload = job["path"]
         if job["ext"] == ".zip":
             send_text(chat_id, "Extracting archive…")
-            count = safe_extract(upload, input_dir)
-            log.info("job %s extracted %s files", job_id, count)
+            os.makedirs(raw_dir, exist_ok=True)
+            try:
+                extracted = safe_extract(upload, raw_dir)
+            except Exception as exc:
+                send_text(chat_id, f"Could not open archive: <code>{esc(exc)}</code>")
+                job["state"] = "failed"
+                return
+            hoist_proxies(raw_dir, job_dir)
+            moved = collect_cookie_files(raw_dir, input_dir)
+            log.info("job %s: %s entries extracted, %s cookie files collected", job_id, extracted, moved)
+            if moved == 0:
+                seen = []
+                for cur, _d, fs in os.walk(raw_dir):
+                    for n in fs[:20]:
+                        seen.append(os.path.relpath(os.path.join(cur, n), raw_dir))
+                preview = "\n".join(f"• <code>{esc(p)}</code>" for p in seen[:15]) or "• (empty archive)"
+                send_text(
+                    chat_id,
+                    "Archive contained no <code>.txt</code> or <code>.json</code> files.\n"
+                    f"Found inside:\n{preview}",
+                )
+                job["state"] = "failed"
+                return
+            shutil.rmtree(raw_dir, ignore_errors=True)
         else:
             shutil.copy2(upload, os.path.join(input_dir, os.path.basename(upload)))
 
-        hoist_proxies(input_dir, job_dir)
-        flatten(input_dir)
-
-        files = sorted(
-            f for f in os.listdir(input_dir) if f.lower().endswith(COOKIE_EXTS)
-        )
+        files = sorted(f for f in os.listdir(input_dir) if f.lower().endswith(COOKIE_EXTS))
         if not files:
-            send_text(
-                chat_id,
-                "No <code>.txt</code> or <code>.json</code> cookie files found in that upload.",
-            )
+            send_text(chat_id, "No cookie files reached the working folder.")
             job["state"] = "failed"
             return
 
@@ -3315,7 +3476,7 @@ def run_job(job: dict) -> None:
             chat_id,
             f"Checking <b>{len(files)}</b> file(s) • {THREADS} threads • "
             f"proxies: {'yes' if has_proxy else 'no'}\n"
-            "Live hits will arrive as they land.",
+            "Live hits arrive as they land.",
         )
 
         cwd = os.getcwd()
@@ -3325,27 +3486,25 @@ def run_job(job: dict) -> None:
         finally:
             os.chdir(cwd)
 
+        stored = ingest_hits(job_dir, job_id, user_id)
+
         results_root = os.path.join(job_dir, "Results")
         listing = os.listdir(results_root) if os.path.isdir(results_root) else []
         method_dirs = [os.path.join(results_root, d) for d in listing if d.startswith("Cookies_Method_")]
-        active_dirs = [os.path.join(results_root, d) for d in listing if d.startswith("Active_Subscriptions_")]
 
         buckets = {}
-        hit_files = []
         for mdir in method_dirs:
             for cur, _dirs, fs in os.walk(mdir):
                 label = os.path.relpath(cur, mdir)
                 for name in fs:
                     if name.lower().endswith(".txt"):
                         buckets[label] = buckets.get(label, 0) + 1
-                        hit_files.append(os.path.join(cur, name))
 
         failed_dir = os.path.join(job_dir, "failed")
         broken_dir = os.path.join(job_dir, "broken")
         failed_n = len(os.listdir(failed_dir)) if os.path.isdir(failed_dir) else 0
         broken_n = len(os.listdir(broken_dir)) if os.path.isdir(broken_dir) else 0
 
-        total_hits = sum(buckets.values())
         lines = [f"<b>Finished</b> — {len(files)} file(s) processed"]
         if buckets:
             lines.append("")
@@ -3354,33 +3513,18 @@ def run_job(job: dict) -> None:
         else:
             lines.append("• no valid accounts")
         if failed_n:
-            lines.append(f"• failed (no cookies / dead): <b>{failed_n}</b>")
+            lines.append(f"• failed: <b>{failed_n}</b>")
         if broken_n:
-            lines.append(f"• broken (proxy / network): <b>{broken_n}</b>")
+            lines.append(f"• broken: <b>{broken_n}</b>")
+        if stored:
+            lines.append("")
+            lines.append(f"{stored} hit(s) saved to the store — browse with /hits")
         send_text(chat_id, "\n".join(lines))
-
-        for path in hit_files[:MAX_HIT_FILES]:
-            send_document(chat_id, path, caption=f"<code>{esc(os.path.basename(path))}</code>")
-        if len(hit_files) > MAX_HIT_FILES:
-            send_text(
-                chat_id,
-                f"{len(hit_files) - MAX_HIT_FILES} more hit file(s) are inside the archive below.",
-            )
 
         for mdir in method_dirs:
             archive = os.path.join(job_dir, os.path.basename(mdir) + ".zip")
             zip_dir(mdir, archive)
             send_document(chat_id, archive, caption="All hits (by plan)")
-
-        for adir in active_dirs:
-            if not any(os.scandir(adir)):
-                continue
-            archive = os.path.join(job_dir, os.path.basename(adir) + ".zip")
-            zip_dir(adir, archive)
-            send_document(chat_id, archive, caption="Active subscriptions only")
-
-        if total_hits == 0:
-            send_text(chat_id, "No hits this run.")
 
         job["state"] = "done"
     except Exception as exc:
@@ -3426,6 +3570,9 @@ def janitor_loop() -> None:
             pass
 
 
+# ----------------------------------------------------------------------
+# Handlers
+# ----------------------------------------------------------------------
 async def cmd_start(update, _ctx) -> None:
     if not authorized(update):
         await update.message.reply_text("Not authorised. Ask the owner for access.")
@@ -3437,8 +3584,8 @@ async def cmd_start(update, _ctx) -> None:
         "• a <code>.json</code> cookie export\n"
         "• a <code>.zip</code> with any number of them (optionally including "
         "<code>proxy.txt</code>)\n\n"
-        "I check everything, send hits live with NFToken links, then hand back "
-        "the hit files and a zip of the results.\n\n"
+        "Hits stream live with NFToken links and are kept on the server. "
+        "Browse them any time with /hits — by plan or by country.\n\n"
         "/help for details.",
         parse_mode=ParseMode.HTML,
     )
@@ -3450,11 +3597,10 @@ async def cmd_help(update, _ctx) -> None:
     await update.message.reply_text(
         "<b>Usage</b>\n"
         "1. Send a cookie file or zip archive.\n"
-        "2. Wait — hits arrive live, each with NFToken login buttons.\n"
-        "3. At the end you get every hit file plus zipped result folders.\n\n"
+        "2. Hits arrive live, each with NFToken login buttons.\n"
+        "3. Everything is stored — /hits lists it by plan or country.\n\n"
         "Include a <code>proxy.txt</code> in the zip (any level) to route the "
-        "checks through proxies. Supported proxy formats are listed at the top "
-        "of a generated <code>proxy.txt</code>.\n\n"
+        "checks through proxies.\n\n"
         f"Threads per job: <b>{THREADS}</b>\n"
         f"Max upload: <b>{MAX_UPLOAD_MB} MB</b> • max unzipped: <b>{MAX_UNZIP_MB} MB</b>\n"
         f"Queue limit: <b>{MAX_QUEUE}</b>",
@@ -3470,7 +3616,12 @@ async def cmd_status(update, _ctx) -> None:
         mine = [j for j in JOBS.values() if j["user_id"] == uid and j["state"] in {"queued", "running"}]
         queued = sum(1 for j in JOBS.values() if j["state"] == "queued")
         running = sum(1 for j in JOBS.values() if j["state"] == "running")
-    body = f"Queue: <b>{queued}</b> waiting • <b>{running}</b> running\nYour active jobs: <b>{len(mine)}</b>"
+    total = db_one("SELECT COUNT(*) c FROM hits")
+    body = (
+        f"Queue: <b>{queued}</b> waiting • <b>{running}</b> running\n"
+        f"Your active jobs: <b>{len(mine)}</b>\n"
+        f"Stored hits: <b>{total['c'] if total else 0}</b>"
+    )
     if mine:
         body += "\n" + "\n".join(
             f"• <code>{j['id'][:8]}</code> — {j['state']} ({j['files']} file(s))" for j in mine
@@ -3505,6 +3656,180 @@ async def cmd_check(update, _ctx) -> None:
     if not authorized(update):
         return
     await update.message.reply_text("Send the cookie file or zip now.")
+
+
+def hits_menu() -> InlineKeyboardMarkup:
+    total = db_one("SELECT COUNT(*) c FROM hits")
+    total = total["c"] if total else 0
+    rows = []
+    plans = db_all("SELECT plan, COUNT(*) c FROM hits GROUP BY plan ORDER BY c DESC LIMIT 10")
+    if plans:
+        rows.append([InlineKeyboardButton("── by plan ──", callback_data="h:noop")])
+        for row in plans:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{row['plan']} ({row['c']})",
+                        callback_data=f"h:l:p:0:{row['plan']}",
+                    )
+                ]
+            )
+    countries = db_all("SELECT country, COUNT(*) c FROM hits GROUP BY country ORDER BY c DESC LIMIT 10")
+    if countries:
+        rows.append([InlineKeyboardButton("── by country ──", callback_data="h:noop")])
+        for row in countries:
+            flag = country_code_to_flag(row["country"]) or "🌐"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{flag} {row['country']} ({row['c']})",
+                        callback_data=f"h:l:c:0:{row['country']}",
+                    )
+                ]
+            )
+    rows.append([InlineKeyboardButton("🕒 Latest", callback_data="h:l:a:0:-")])
+    if total:
+        rows.append([InlineKeyboardButton("🗑 Clear store", callback_data="h:purge")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_hits(update, _ctx) -> None:
+    if not authorized(update):
+        return
+    total = db_one("SELECT COUNT(*) c FROM hits")
+    total = total["c"] if total else 0
+    if not total:
+        await update.message.reply_text("Store is empty. Send a file first.")
+        return
+    with_nft = db_one("SELECT COUNT(*) c FROM hits WHERE has_nft = 1")
+    await update.message.reply_text(
+        f"<b>Stored hits:</b> {total} (with NFToken: {with_nft['c'] if with_nft else 0})\n"
+        "Pick a plan or a country:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=hits_menu(),
+    )
+
+
+async def cb_hits(update, ctx) -> None:
+    query = update.callback_query
+    if not query or not authorized(update):
+        return
+    await query.answer()
+    data = query.data or ""
+
+    if data == "h:noop":
+        return
+
+    if data == "h:menu":
+        total = db_one("SELECT COUNT(*) c FROM hits")
+        if not total or not total["c"]:
+            await query.edit_message_text("Store is empty.")
+            return
+        await query.edit_message_text(
+            f"<b>Stored hits:</b> {total['c']}\nPick a plan or a country:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=hits_menu(),
+        )
+        return
+
+    if data == "h:purge":
+        await query.edit_message_text(
+            "Delete every stored hit and its file?",
+            reply_markup=InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("Yes, wipe", callback_data="h:purge:yes"),
+                    InlineKeyboardButton("Back", callback_data="h:menu"),
+                ]]
+            ),
+        )
+        return
+
+    if data == "h:purge:yes":
+        removed = 0
+        for row in db_all("SELECT path FROM hits"):
+            try:
+                os.remove(row["path"])
+                removed += 1
+            except Exception:
+                pass
+        with db() as conn:
+            conn.execute("DELETE FROM hits")
+        shutil.rmtree(STORE_DIR, ignore_errors=True)
+        init_store()
+        await query.edit_message_text(f"Store wiped ({removed} file(s) deleted).")
+        return
+
+    if data.startswith("h:l:"):
+        _, _, kind, page_raw, value = data.split(":", 4)
+        page = max(0, int(page_raw or 0))
+        if kind == "p":
+            where, args, title = "plan = ?", (value,), f"Plan: {value}"
+        elif kind == "c":
+            where, args, title = "country = ?", (value,), f"Country: {value}"
+        else:
+            where, args, title = "1=1", (), "Latest hits"
+
+        total = db_one(f"SELECT COUNT(*) c FROM hits WHERE {where}", args)
+        total = total["c"] if total else 0
+        if not total:
+            await query.edit_message_text("Nothing here.", reply_markup=hits_menu())
+            return
+        pages = max(1, (total + HITS_PAGE_SIZE - 1) // HITS_PAGE_SIZE)
+        page = min(page, pages - 1)
+        rows = db_all(
+            f"SELECT * FROM hits WHERE {where} ORDER BY created DESC LIMIT ? OFFSET ?",
+            args + (HITS_PAGE_SIZE, page * HITS_PAGE_SIZE),
+        )
+
+        keyboard = []
+        for row in rows:
+            flag = country_code_to_flag(row["country"]) or "🌐"
+            label = f"{flag} {row['email']}"
+            if row["has_nft"]:
+                label += " 🔑"
+            keyboard.append([InlineKeyboardButton(label[:58], callback_data=f"h:s:{row['id']}")])
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀", callback_data=f"h:l:{kind}:{page - 1}:{value}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="h:noop"))
+        if page + 1 < pages:
+            nav.append(InlineKeyboardButton("▶", callback_data=f"h:l:{kind}:{page + 1}:{value}"))
+        keyboard.append(nav)
+        keyboard.append([InlineKeyboardButton("« Menu", callback_data="h:menu")])
+
+        await query.edit_message_text(
+            f"<b>{esc(title)}</b> — {total} hit(s)\nTap one to receive the file.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return
+
+    if data.startswith("h:s:"):
+        hit_id = int(data.split(":", 2)[2])
+        row = db_one("SELECT * FROM hits WHERE id = ?", (hit_id,))
+        if not row:
+            await query.answer("Gone", show_alert=True)
+            return
+        path = row["path"]
+        if not os.path.exists(path):
+            await query.answer("File missing on disk", show_alert=True)
+            return
+        flag = country_code_to_flag(row["country"]) or "🌐"
+        caption = (
+            f"{flag} <b>{esc(row['country'])}</b> • {esc(row['plan'])}\n"
+            f"<code>{esc(row['email'])}</code>"
+        )
+        try:
+            with open(path, "rb") as handle:
+                await ctx.bot.send_document(
+                    query.message.chat_id,
+                    document=handle,
+                    filename=os.path.basename(path).split("_", 1)[-1],
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as exc:
+            await query.message.reply_text(f"Send failed: <code>{esc(exc)}</code>", parse_mode=ParseMode.HTML)
 
 
 async def on_document(update, ctx) -> None:
@@ -3565,6 +3890,7 @@ async def post_init(app) -> None:
 
     BASE_CONFIG = load_config()[0]
     os.makedirs(JOBS_DIR, exist_ok=True)
+    init_store()
 
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
     me = await app.bot.get_me()
@@ -3584,12 +3910,14 @@ def start_health_server() -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.rstrip("/") in ("/healthz", "/health"):
+                total = db_one("SELECT COUNT(*) c FROM hits")
                 body = json.dumps(
                     {
                         "ok": True,
                         "uptime_s": int(time.time() - STARTED_AT),
                         "queue": JOB_QUEUE.qsize(),
                         "jobs": len(JOBS),
+                        "stored_hits": total["c"] if total else 0,
                         "worker_alive": bool(WORKER and WORKER.is_alive()),
                     }
                 ).encode()
@@ -3652,16 +3980,18 @@ def build_app():
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("hits", cmd_hits))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CallbackQueryHandler(cb_hits, pattern=r"^h:"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     return app
 
 
 def bot_main() -> None:
-    log.info("boot: python=%s cwd=%s threads=%s", sys.version.split()[0], os.getcwd(), THREADS)
+    log.info("boot: python=%s cwd=%s threads=%s store=%s", sys.version.split()[0], os.getcwd(), THREADS, STORE_DIR)
     preflight()
     if not ALLOWED_USER_IDS:
         log.warning("ALLOWED_USER_IDS empty — bot is open to everyone")
@@ -3674,7 +4004,7 @@ def bot_main() -> None:
         try:
             app = build_app()
             log.info("polling started (attempt %s)", attempt)
-            app.run_polling(allowed_updates=["message"], drop_pending_updates=True)
+            app.run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=True)
             log.info("polling stopped cleanly")
             return
         except KeyboardInterrupt:
