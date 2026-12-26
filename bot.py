@@ -4,6 +4,7 @@ Multi-engine Telegram control bot for VT-PR, Fuckdl and PlayVine.
 
 - cbgram (MTPROTO, Rust core via cbcrypto) bot token client
 - per-engine cookie upload (Netscape, normalized + parser-verified)
+- auth pre-flight per service, so a missing cookie is reported before queueing
 - engine-aware /dl passthrough to each repo's own CLI, sources untouched
 - live download speed / ETA from aria2c + N_m3u8DL-RE + mkvmerge + tqdm output
   and from each engine's temp byte growth, plus real upload speed / ETA
@@ -170,6 +171,7 @@ class Engine:
     logs: Path
     config: Path
     key_db: Path
+    svc_config: Path
     lower_dirs: bool
     binaries: Path
     data_root: Path
@@ -219,6 +221,7 @@ def _engine(
     logs_rel: str,
     config_rel: str,
     key_db_rel: str,
+    svc_rel: str,
     lower_dirs: bool,
 ) -> Engine:
     root = Path(_env(f"{key.upper()}_HOME", home))
@@ -237,6 +240,7 @@ def _engine(
         logs=root / logs_rel,
         config=root / config_rel,
         key_db=root / key_db_rel,
+        svc_config=root / svc_rel,
         lower_dirs=lower_dirs,
         binaries=root / "binaries",
         data_root=data_root,
@@ -247,17 +251,20 @@ ENGINES: dict[str, Engine] = {
     "vt": _engine(
         "vt", "VT-PR", "/app/vt", "vinetrimmer", "vt.py", "VT_PY", ".venv/bin/python",
         "vinetrimmer/Cookies", "Downloads", "Temp", "vinetrimmer/Cache",
-        "vinetrimmer/Logs", "vinetrimmer/vinetrimmer.yml", "vinetrimmer/key_store.db", True,
+        "vinetrimmer/Logs", "vinetrimmer/vinetrimmer.yml", "vinetrimmer/key_store.db",
+        "vinetrimmer/config/Services", True,
     ),
     "fk": _engine(
         "fk", "Fuckdl", "/app/fuckdl", "fuckdl", "fuckdl/fuckdl.py", "FK_PY", ".venv/bin/python",
         "fuckdl/cookies", "../downloads", "../temp", "fuckdl/cache",
-        "fuckdl/logs", "fuckdl/fuckdl.yml", "fuckdl/key_store.db", False,
+        "fuckdl/logs", "fuckdl/fuckdl.yml", "fuckdl/key_store.db",
+        "fuckdl/config/services", False,
     ),
     "pv": _engine(
         "pv", "PlayVine", "/app/pv", "playvine", "playvine/playvine.py", "PV_PY", ".venv/bin/python",
         "playvine/Cookies", "Downloads", "Temp", "playvine/Cache",
-        "playvine/Logs", "playvine/playvine.yml", "playvine/key_store.db", False,
+        "playvine/Logs", "playvine/playvine.yml", "playvine/key_store.db",
+        "playvine/config/Services", False,
     ),
 }
 
@@ -456,6 +463,52 @@ def save_config(engine: Engine, cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# auth pre-flight
+# --------------------------------------------------------------------------- #
+
+def service_config(engine: Engine, service: str) -> dict:
+    for name in (service.lower(), service):
+        path = engine.svc_config / f"{name}.yml"
+        if path.is_file():
+            try:
+                return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            except (OSError, yaml.YAMLError):
+                return {}
+    return {}
+
+
+def has_cookie(engine: Engine, service: str) -> bool:
+    directory = cookie_dir(engine, service)
+    return directory.is_dir() and any(directory.glob("*.txt"))
+
+
+def has_credential(engine: Engine, service: str, profile: str = "default") -> bool:
+    cred = (load_config(engine).get("credentials") or {}).get(service)
+    if isinstance(cred, dict):
+        return bool(cred.get(profile) or cred.get("default"))
+    return bool(cred)
+
+
+def auth_gap(engine: Engine, service: str, profile: str = "default") -> str | None:
+    """Return a reason when the service needs auth and none is configured."""
+    if service_config(engine, service).get("needs_auth") is False:
+        return None
+    if has_cookie(engine, service) or has_credential(engine, service, profile):
+        return None
+    return "no cookies or credentials"
+
+
+def auth_hint(engine: Engine, service: str, profile: str = "default") -> str:
+    return (
+        f"<b>{service}</b> on {engine.label} has no auth configured.\n\n"
+        f"upload it with <code>/cookie {service} {profile} {engine.key}</code>\n"
+        f"expected file: <code>{html.escape(str(cookie_path(engine, service, profile)))}</code>\n\n"
+        f"or add credentials with <code>/set {engine.key} credentials</code>.\n"
+        f"append <code>--force</code> to run without either."
+    )
+
+
+# --------------------------------------------------------------------------- #
 # job model
 # --------------------------------------------------------------------------- #
 
@@ -465,6 +518,7 @@ class Job:
     engine: Engine
     args: list[str]
     title: str
+    service: str = ""
     id: str = field(default_factory=lambda: format(int(time.time() * 1000) % 10 ** 8, "x"))
     phase: str = "queued"
     total: int = 0
@@ -668,6 +722,8 @@ async def run_job(job: Job) -> None:
     if job.proc.returncode != 0:
         job.phase = "failed"
         job.tail.append(f"exit code {job.proc.returncode}")
+        if job.service and any("no cookies or credentials" in line for line in job.tail):
+            job.tail.append(f"fix: /cookie {job.service} default {engine.key}")
         await finish(job)
         return
 
@@ -986,7 +1042,8 @@ async def cmd_help(client, message):
         "/list and /keys use the default engine; /engine sets it.\n\n"
         "<b>Download</b>\n"
         "<code>/dl [-q 1080] [-r HDR] [-al en] [-sl all] [-w S01E01] [--proxy xx] SERVICE ID</code>\n"
-        "Flags are passed through untouched, so each engine's own options work.\n\n"
+        "Flags are passed through untouched, so each engine's own options work.\n"
+        "Services that need auth are checked first; add <code>--force</code> to skip that.\n\n"
         "<b>Cookies</b>\n"
         "<code>/cookie</code> then pick a service and send the .txt.\n"
         "<code>/cookie AMZN default fk</code> targets one engine.\n"
@@ -1162,6 +1219,9 @@ async def cmd_download(client, message):
         await message.reply_text(f"bad quoting: {exc}")
         return
 
+    force = any(a in ("--force", "-force") for a in args)
+    args = [a for a in args if a not in ("--force", "-force")]
+
     if command == "list":
         args.append("--list")
     elif command == "keys":
@@ -1169,15 +1229,26 @@ async def cmd_download(client, message):
 
     engine = ENGINES[key]
     if not engine.installed:
-        await message.reply_text(f"{engine.label} is not installed in this image")
+        await message.reply_text(
+            f"{engine.label} is not installed in this image.\n"
+            f"expected entry <code>{html.escape(str(engine.entry))}</code>"
+        )
         return
 
     service = next((resolve_service(a) for a in args if resolve_service(a)), None)
+
+    if service and not force:
+        reason = auth_gap(engine, service)
+        if reason:
+            await message.reply_text(auth_hint(engine, service))
+            return
+
     job = Job(
         chat_id=message.chat.id,
         engine=engine,
         args=args,
         title=f"{command.upper()} {service or '?'} · {' '.join(args)}",
+        service=service or "",
     )
     await QUEUE.put(job)
     await message.reply_text(
