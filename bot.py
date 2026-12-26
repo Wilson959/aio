@@ -143,6 +143,14 @@ SPEED_WINDOW = 15.0
 TAIL_LINES = 7
 MAX_CHAT = 3800
 
+app = Client(
+    "vtpr",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    workdir=str(SESSION_DIR),
+)
+
 # --------------------------------------------------------------------------- #
 # engines
 # --------------------------------------------------------------------------- #
@@ -365,7 +373,6 @@ def write_default_engine(key: str) -> None:
 # --------------------------------------------------------------------------- #
 
 def _relink(link: Path, target: Path, is_dir: bool) -> None:
-    link = link.resolve() if link.is_symlink() else link
     target.parent.mkdir(parents=True, exist_ok=True)
     if is_dir:
         target.mkdir(parents=True, exist_ok=True)
@@ -550,7 +557,6 @@ RE_M3U8 = re.compile(
 )
 RE_MUX = re.compile(r"Progress:\s*(\d+)%")
 RE_TQDM = re.compile(r"(\d+)%\|.*?\|\s*([\d.]+\w+)/([\d.]+\w+).*?([\d.]+\w+/s)")
-RE_PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
 
 
 async def poll_temp(job: Job) -> None:
@@ -983,7 +989,7 @@ async def cmd_help(client, message):
         "Flags are passed through untouched, so each engine's own options work.\n\n"
         "<b>Cookies</b>\n"
         "<code>/cookie</code> then pick a service and send the .txt.\n"
-        "<code>/cookie AMZN default fk</code> targets one engine, profile and engine order free.\n"
+        "<code>/cookie AMZN default fk</code> targets one engine.\n"
         "Export from the service homepage with <i>Get cookies.txt LOCALLY</i>.\n\n"
         "<b>Config</b>\n"
         "<code>/cfg vt</code> shows that engine's file, <code>/set vt tag MINE</code> changes a key.\n\n"
@@ -1065,7 +1071,8 @@ async def cmd_delcookie(client, message):
         await message.reply_text("unknown service")
         return
     profile = parts[1] if len(parts) > 1 else None
-    targets = [ENGINES[resolve_engine(parts[2])]] if len(parts) > 2 and resolve_engine(parts[2]) else list(ENGINES.values())
+    chosen = resolve_engine(parts[2]) if len(parts) > 2 else None
+    targets = [ENGINES[chosen]] if chosen else list(ENGINES.values())
     removed = 0
     for engine in targets:
         directory = cookie_dir(engine, service)
@@ -1119,11 +1126,8 @@ async def on_document(client, message):
         await message.reply_text(f"rejected, cookiejar would not load it: {check}")
         return
 
-    engines = (
-        [ENGINES[resolve_engine(target)]]
-        if target != "all" and resolve_engine(target)
-        else [e for e in ENGINES.values() if e.installed]
-    )
+    chosen = resolve_engine(target)
+    engines = [ENGINES[chosen]] if chosen else [e for e in ENGINES.values() if e.installed]
     saved = [f"<code>{html.escape(str(store_cookie(e, service, profile, text)))}</code>" for e in engines]
     await message.reply_text(
         f"saved <b>{service}</b> / <code>{html.escape(profile)}</code> — {detail}, {check}\n"
