@@ -6,7 +6,8 @@ Multi-engine Telegram control bot for VT-PR, Fuckdl and PlayVine.
 - per-engine cookie upload (Netscape, normalized + parser-verified)
 - auth pre-flight per service, so a missing cookie is reported before queueing
 - engine-aware /dl passthrough to each repo's own CLI, sources untouched
-- crashed runs retry once on the next engine unless --no-fallback
+- crashed runs retry once on the next engine; Amazon manifest errors retry with --ism
+- /retry and /clearcache for stale cookie and cache situations
 - live download speed / ETA from aria2c + N_m3u8DL-RE + mkvmerge + tqdm output
   and from each engine's temp byte growth, plus real upload speed / ETA
 - bot commands auto-registered on startup
@@ -561,7 +562,7 @@ def save_config(engine: Engine, cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# auth pre-flight
+# auth pre-flight and failure diagnosis
 # --------------------------------------------------------------------------- #
 
 def service_config(engine: Engine, service: str) -> dict:
@@ -618,13 +619,21 @@ def is_crash(job: Job) -> bool:
 
 def diagnose(job: Job) -> str | None:
     text = "\n".join(job.tail)
+    service = job.service or "SERVICE"
     checks = (
+        ("cookies might be outdated",
+         f"cookies are stale — re-export and run /cookie {service} default {job.engine.key}"),
+        ("reactContext", "Netflix session data missing, cookies are expired"),
+        ("Playback Manifest",
+         "Amazon rejected the manifest — /clearcache vt Amazon, fresh cookies, then /retry"),
         ("KeyError: 'episodeList'", "page has no episodeList — movie or regional detail page"),
-        ("has no cookies or credentials", f"auth missing, run /cookie {job.service or 'SERVICE'} default {job.engine.key}"),
+        ("has no cookies or credentials",
+         f"auth missing, run /cookie {service} default {job.engine.key}"),
         ("Unable to get title", "the service rejected that title id"),
         ("No content keys", "the CDM returned no keys"),
-        ("Unable to find", "a required binary is missing from binaries/"),
+        ("PRS.NoRights", "CDM needs reprovisioning or the DTID is wrong for this device"),
         ("TooManyDevices", "Amazon device limit, reprovision the CDM"),
+        ("Unable to find", "a required binary is missing from binaries/"),
     )
     for needle, hint in checks:
         if needle in text:
@@ -645,6 +654,7 @@ class Job:
     service: str = ""
     tried: set[str] = field(default_factory=set)
     allow_fallback: bool = True
+    ism_retry: bool = False
     id: str = field(default_factory=lambda: format(int(time.time() * 1000) % 10 ** 8, "x"))
     phase: str = "queued"
     total: int = 0
@@ -682,6 +692,7 @@ class Job:
 JOBS: dict[str, Job] = {}
 QUEUE: asyncio.Queue[Job] = asyncio.Queue()
 PENDING: dict[int, tuple[str, str, str]] = {}
+LAST: deque[tuple[str, list[str], str, str]] = deque(maxlen=10)
 
 
 def render(job: Job) -> str:
@@ -801,20 +812,21 @@ async def notify(chat_id: int, text: str) -> int | None:
     return None
 
 
-async def requeue(job: Job, engine: Engine) -> None:
+async def requeue(job: Job, engine: Engine, extra: list[str] | None = None, note: str | None = None) -> None:
     follow = Job(
         chat_id=job.chat_id,
         engine=engine,
-        args=list(job.args),
+        args=list(job.args) + list(extra or []),
         title=job.title,
         service=job.service,
         tried=job.tried | {job.engine.key},
         allow_fallback=job.allow_fallback,
+        ism_retry=job.ism_retry,
     )
     await QUEUE.put(follow)
     await notify(
         job.chat_id,
-        f"↪ {job.engine.label} crashed, retrying on {engine.label} (<code>{follow.id}</code>)",
+        note or f"↪ {job.engine.label} crashed, retrying on {engine.label} (<code>{follow.id}</code>)",
     )
 
 
@@ -869,6 +881,21 @@ async def run_job(job: Job) -> None:
         hint = diagnose(job)
         if hint:
             job.tail.append(hint)
+
+        if (
+            job.service == "Amazon"
+            and not job.ism_retry
+            and "--ism" not in job.args
+            and "Playback Manifest" in "\n".join(job.tail)
+        ):
+            job.ism_retry = True
+            await finish(job)
+            await requeue(
+                job, engine,
+                extra=["--ism"],
+                note=f"↪ Amazon manifest rejected, retrying with --ism (<code>{job.id}</code>)",
+            )
+            return
 
         fallback = next_engine(engine.key) if job.allow_fallback and is_crash(job) else None
         if fallback and fallback.key not in job.tried:
@@ -1135,6 +1162,8 @@ COMMAND_SPECS = [
     ("cookie", "upload cookies for a service"),
     ("cookies", "show stored cookie sets"),
     ("delcookie", "delete stored cookies"),
+    ("clearcache", "clear an engine service cache"),
+    ("retry", "re-run a recent job"),
     ("cfg", "show an engine config"),
     ("set", "set a config value"),
     ("jobs", "running and queued jobs"),
@@ -1196,8 +1225,10 @@ async def cmd_help(client, message):
         "<code>/dl [-q 1080] [-r HDR10] [-al en] [-sl all] [-w S01E01] [--proxy xx] SERVICE ID</code>\n"
         "Flags are passed through untouched, so each engine's own options work.\n"
         "Services that need auth are checked first; add <code>--force</code> to skip that.\n\n"
-        "<b>Crashes</b>\n"
-        "A crashed run is retried once on the next engine. <code>--no-fallback</code> disables that.\n\n"
+        "<b>Failures</b>\n"
+        "Crashes retry once on the next engine; <code>--no-fallback</code> disables that.\n"
+        "Amazon manifest errors retry once with <code>--ism</code>.\n"
+        "<code>/retry</code> re-runs the last command, <code>/clearcache vt Amazon</code> drops stale cache.\n\n"
         "<b>Cookies</b>\n"
         "<code>/cookie</code> then pick a service and send the .txt.\n"
         "<code>/cookie AMZN default fk</code> targets one engine.\n"
@@ -1409,6 +1440,7 @@ async def cmd_download(client, message):
         service=service or "",
         allow_fallback=allow_fallback,
     )
+    LAST.appendleft((engine.key, list(args), service or "", job.title))
     await QUEUE.put(job)
     await message.reply_text(
         f"queued <code>{job.id}</code> on {engine.label} (position {QUEUE.qsize()})\n"
@@ -1443,6 +1475,64 @@ async def cmd_cancel(client, message):
             with contextlib.suppress(ProcessLookupError):
                 job.proc.kill()
     await message.reply_text(f"cancelled {len(targets)} job(s)")
+
+
+@app.on_message(filters.command("retry") & filters.private)
+@guard
+async def cmd_retry(client, message):
+    parts = message.text.split()[1:]
+    if not LAST:
+        await message.reply_text("nothing recorded to retry yet")
+        return
+    index = 0
+    if parts and parts[0].isdigit() and 1 <= int(parts[0]) <= len(LAST):
+        index = int(parts[0]) - 1
+    key, args, service, title = LAST[index]
+    engine = ENGINES[key]
+    if not engine.installed:
+        await message.reply_text(f"{engine.label} is not installed")
+        return
+    job = Job(
+        chat_id=message.chat.id,
+        engine=engine,
+        args=list(args),
+        title=f"RETRY {title}",
+        service=service,
+    )
+    await QUEUE.put(job)
+    await message.reply_text(
+        f"re-queued <code>{job.id}</code> on {engine.label}\n<code>{html.escape(' '.join(args))}</code>"
+    )
+
+
+@app.on_message(filters.command("clearcache") & filters.private)
+@guard
+async def cmd_clearcache(client, message):
+    parts = message.text.split()[1:]
+    chosen = resolve_engine(parts[0]) if parts else None
+    if parts and not chosen:
+        await message.reply_text("engine must be vt, fk or pv")
+        return
+    service = resolve_service(parts[1]) if len(parts) > 1 else None
+    targets = [ENGINES[chosen]] if chosen else list(ENGINES.values())
+
+    removed = 0
+    for engine in targets:
+        if not engine.cache.is_dir():
+            continue
+        if service:
+            names = {service, service.lower(), service.upper()}
+            directories = [engine.cache / n for n in names if (engine.cache / n).is_dir()]
+        else:
+            directories = [d for d in engine.cache.iterdir() if d.is_dir()]
+        for directory in directories:
+            shutil.rmtree(directory, ignore_errors=True)
+            removed += 1
+
+    await message.reply_text(
+        f"cleared {removed} cache director{'y' if removed == 1 else 'ies'}"
+        + (f" for {service}" if service else "")
+    )
 
 
 def recent_files(limit: int = 15) -> list[tuple[Engine, Path]]:
