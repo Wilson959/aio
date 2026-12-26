@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-VT-PR Telegram control bot.
+Multi-engine Telegram control bot for VT-PR, Fuckdl and PlayVine.
 
 - cbgram (MTPROTO, Rust core via cbcrypto) bot token client
-- cookie .txt upload -> vinetrimmer/Cookies/<Service>/<profile>.txt
-- /dl passthrough -> `python vt.py dl ...` (VT-PR source untouched)
-- live download speed / ETA from aria2c + N_m3u8DL-RE + mkvmerge output
-  and from Temp/ byte growth, plus real upload speed / ETA from cbgram
+- per-engine cookie upload (Netscape, normalized + parser-verified)
+- engine-aware /dl passthrough to each repo's own CLI, sources untouched
+- live download speed / ETA from aria2c + N_m3u8DL-RE + mkvmerge + tqdm output
+  and from each engine's temp byte growth, plus real upload speed / ETA
 - bot commands auto-registered on startup
 """
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import html
+import json
 import os
 import re
 import shlex
@@ -26,6 +27,7 @@ import time
 import traceback
 from collections import deque
 from dataclasses import dataclass, field
+from http.cookiejar import MozillaCookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -73,11 +75,8 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 
-def _env(name: str, default: str | None = None, required: bool = False) -> str:
-    val = os.environ.get(name, default)
-    if required and not val:
-        sys.exit(f"missing required env var: {name}")
-    return val or ""
+def _env(name: str, default: str | None = None) -> str:
+    return (os.environ.get(name) or default or "").strip()
 
 
 def _pick(*names: str) -> str:
@@ -113,9 +112,6 @@ except ValueError:
     sys.exit(f"API_ID must be numeric, got {API_ID_RAW!r}")
 
 APP_HOME = Path(__file__).resolve().parent
-VT_HOME = Path(_env("VT_HOME", str(APP_HOME / "vt")))
-VT_ENTRY = VT_HOME / "vt.py"
-VT_BIN = VT_HOME / "binaries"
 
 
 def _data_dir() -> Path:
@@ -135,16 +131,9 @@ def _data_dir() -> Path:
 
 
 DATA_DIR = _data_dir()
-
 SESSION_DIR = DATA_DIR / "sessions"
-COOKIE_ROOT = DATA_DIR / "Cookies"
-DOWNLOAD_DIR = DATA_DIR / "Downloads"
-TEMP_DIR = DATA_DIR / "Temp"
-CACHE_DIR = DATA_DIR / "Cache"
-LOG_DIR = DATA_DIR / "Logs"
 INBOX_DIR = DATA_DIR / "inbox"
-USER_CONFIG = DATA_DIR / "vinetrimmer.yml"
-KEY_DB = DATA_DIR / "key_store.db"
+USER_ENGINE_FILE = DATA_DIR / "default_engine.txt"
 
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", _env("ALLOWED_USERS")) if x.isdigit()}
 
@@ -154,15 +143,126 @@ SPEED_WINDOW = 15.0
 TAIL_LINES = 7
 MAX_CHAT = 3800
 
-VT_PY = Path(_env("VT_PY", str(VT_HOME / ".venv" / "bin" / "python")))
+# --------------------------------------------------------------------------- #
+# engines
+# --------------------------------------------------------------------------- #
 
-app = Client(
-    "vtpr",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    bot_token=BOT_TOKEN,
-    workdir=str(SESSION_DIR),
-)
+@dataclass(frozen=True)
+class Engine:
+    key: str
+    label: str
+    home: Path
+    pkg: str
+    entry: Path
+    python: Path
+    cookie_root: Path
+    downloads: Path
+    temp: Path
+    cache: Path
+    logs: Path
+    config: Path
+    key_db: Path
+    lower_dirs: bool
+    binaries: Path
+    data_root: Path
+
+    @property
+    def argv0(self) -> list[str]:
+        return [str(self.python), str(self.entry), "dl"]
+
+    @property
+    def installed(self) -> bool:
+        return self.entry.is_file() and self.python.is_file()
+
+    def data_dirs(self) -> list[Path]:
+        return [
+            self.data_root / "Downloads",
+            self.data_root / "Temp",
+            self.data_root / "Cookies",
+            self.data_root / "Cache",
+            self.data_root / "Logs",
+        ]
+
+    def links(self) -> list[tuple[Path, Path, bool]]:
+        d = self.data_root
+        return [
+            (self.downloads, d / "Downloads", True),
+            (self.temp, d / "Temp", True),
+            (self.cookie_root, d / "Cookies", True),
+            (self.cache, d / "Cache", True),
+            (self.logs, d / "Logs", True),
+            (self.key_db, d / "key_store.db", False),
+            (self.config, d / "config.yml", False),
+        ]
+
+
+def _engine(
+    key: str,
+    label: str,
+    home: str,
+    pkg: str,
+    entry: str,
+    py_env: str,
+    default_py: str,
+    cookie_rel: str,
+    downloads_rel: str,
+    temp_rel: str,
+    cache_rel: str,
+    logs_rel: str,
+    config_rel: str,
+    key_db_rel: str,
+    lower_dirs: bool,
+) -> Engine:
+    root = Path(_env(f"{key.upper()}_HOME", home))
+    data_root = DATA_DIR / key
+    return Engine(
+        key=key,
+        label=label,
+        home=root,
+        pkg=pkg,
+        entry=root / entry,
+        python=Path(_env(py_env, str(root / default_py))),
+        cookie_root=root / cookie_rel,
+        downloads=root / downloads_rel,
+        temp=root / temp_rel,
+        cache=root / cache_rel,
+        logs=root / logs_rel,
+        config=root / config_rel,
+        key_db=root / key_db_rel,
+        lower_dirs=lower_dirs,
+        binaries=root / "binaries",
+        data_root=data_root,
+    )
+
+
+ENGINES: dict[str, Engine] = {
+    "vt": _engine(
+        "vt", "VT-PR", "/app/vt", "vinetrimmer", "vt.py", "VT_PY", ".venv/bin/python",
+        "vinetrimmer/Cookies", "Downloads", "Temp", "vinetrimmer/Cache",
+        "vinetrimmer/Logs", "vinetrimmer/vinetrimmer.yml", "vinetrimmer/key_store.db", True,
+    ),
+    "fk": _engine(
+        "fk", "Fuckdl", "/app/fuckdl", "fuckdl", "fuckdl/fuckdl.py", "FK_PY", ".venv/bin/python",
+        "fuckdl/cookies", "../downloads", "../temp", "fuckdl/cache",
+        "fuckdl/logs", "fuckdl/fuckdl.yml", "fuckdl/key_store.db", False,
+    ),
+    "pv": _engine(
+        "pv", "PlayVine", "/app/pv", "playvine", "playvine/playvine.py", "PV_PY", ".venv/bin/python",
+        "playvine/Cookies", "Downloads", "Temp", "playvine/Cache",
+        "playvine/Logs", "playvine/playvine.yml", "playvine/key_store.db", False,
+    ),
+}
+
+ENGINE_ALIASES = {
+    "vt": "vt", "v": "vt", "vtpr": "vt", "vinetrimmer": "vt",
+    "fk": "fk", "fuckdl": "fk", "f": "fk",
+    "pv": "pv", "p": "pv", "playvine": "pv", "vine": "pv",
+}
+
+
+def resolve_engine(raw: str) -> str | None:
+    return ENGINE_ALIASES.get(raw.strip().lower())
+
 
 # --------------------------------------------------------------------------- #
 # services
@@ -173,13 +273,20 @@ CANONICAL = [
     "GooglePlay", "Hotstar", "Hulu", "iTunes", "Jio", "Max", "MoviesAnywhere",
     "Mubi", "Netflix", "ParamountPlus", "Peacock", "RakutenTV", "SonyLiv",
     "Sunnxt", "Viu",
+    "ADN", "Arte", "BritBox", "Canal+", "ClaroVideo", "Crave", "Crunchyroll",
+    "CTV", "DiscoveryPlus", "DSCPUS", "Fandango", "Fawesome", "FujiTV", "HBOMax",
+    "Hidive", "HuluJP", "iQ", "ITV", "Kocowa", "M6", "MeliPlay", "MGM+",
+    "Molotov", "MY5", "NFB", "ParamountPlus4K", "Plex", "PlutoTV", "Skyshowtime",
+    "Stan", "Tenk", "TFO", "TouTV", "TUBI", "TV5Unis", "UniversalPlus",
+    "UniversCine", "UPLAY", "Viki", "Vix", "WowTV", "Youtube",
 ]
 ALIASES = {
     "amzn": "Amazon", "atvp": "AppleTVPlus", "ip": "BBCiPlayer", "dsnp": "DisneyPlus",
     "glb": "Globoplay", "play": "GooglePlay", "hs": "Hotstar", "it": "iTunes",
     "ma": "MoviesAnywhere", "nf": "Netflix", "pmp": "ParamountPlus",
     "pmtp": "ParamountPlus", "pcok": "Peacock", "rktn": "RakutenTV",
-    "sl": "SonyLiv", "snxt": "Sunnxt",
+    "sl": "SonyLiv", "snxt": "Sunnxt", "cr": "Crunchyroll", "hbo": "HBOMax",
+    "yt": "Youtube", "pluto": "PlutoTV",
 }
 SERVICES: dict[str, str] = {}
 for _c in CANONICAL:
@@ -241,11 +348,24 @@ def truncate(text: str, limit: int = MAX_CHAT) -> str:
     return text if len(text) <= limit else text[: limit - 20] + "\n… (truncated)"
 
 
+def read_default_engine() -> str:
+    try:
+        key = USER_ENGINE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "vt"
+    return key if key in ENGINES else "vt"
+
+
+def write_default_engine(key: str) -> None:
+    USER_ENGINE_FILE.write_text(key, encoding="utf-8")
+
+
 # --------------------------------------------------------------------------- #
 # bootstrap: persistent layout
 # --------------------------------------------------------------------------- #
 
 def _relink(link: Path, target: Path, is_dir: bool) -> None:
+    link = link.resolve() if link.is_symlink() else link
     target.parent.mkdir(parents=True, exist_ok=True)
     if is_dir:
         target.mkdir(parents=True, exist_ok=True)
@@ -276,48 +396,56 @@ def _relink(link: Path, target: Path, is_dir: bool) -> None:
 
 
 def bootstrap() -> None:
-    for d in (SESSION_DIR, COOKIE_ROOT, DOWNLOAD_DIR, TEMP_DIR, CACHE_DIR, LOG_DIR, INBOX_DIR):
-        d.mkdir(parents=True, exist_ok=True)
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
 
-    if not VT_ENTRY.is_file():
-        _warn(f"VT-PR entry not found at {VT_ENTRY}; downloads will fail")
-        return
-    if not VT_PY.is_file():
-        _warn(f"VT venv python not found at {VT_PY}; downloads will fail")
+    vt_bin = ENGINES["vt"].binaries
 
-    repo_cfg = VT_HOME / "vinetrimmer" / "vinetrimmer.yml"
-    if not USER_CONFIG.exists() and repo_cfg.is_file() and not repo_cfg.is_symlink():
-        shutil.copy2(repo_cfg, USER_CONFIG)
+    for engine in ENGINES.values():
+        if not engine.installed:
+            _warn(f"{engine.label}: missing {engine.entry} or {engine.python}; engine disabled")
+            continue
 
-    links = [
-        (VT_HOME / "Downloads", DOWNLOAD_DIR, True),
-        (VT_HOME / "Temp", TEMP_DIR, True),
-        (VT_HOME / "vinetrimmer" / "Cookies", COOKIE_ROOT, True),
-        (VT_HOME / "vinetrimmer" / "Cache", CACHE_DIR, True),
-        (VT_HOME / "vinetrimmer" / "Logs", LOG_DIR, True),
-        (VT_HOME / "vinetrimmer" / "key_store.db", KEY_DB, False),
-        (VT_HOME / "vinetrimmer" / "vinetrimmer.yml", USER_CONFIG, False),
-    ]
-    for link, target, is_dir in links:
-        try:
-            _relink(link, target, is_dir)
-        except OSError as exc:
-            _warn(f"could not link {link} -> {target}: {exc}")
+        for d in engine.data_dirs():
+            d.mkdir(parents=True, exist_ok=True)
+
+        default_cfg = engine.home / engine.pkg / engine.config.name
+        if not engine.config.exists() and default_cfg.is_file() and not default_cfg.is_symlink():
+            shutil.copy2(default_cfg, engine.config)
+
+        if engine.key != "vt" and vt_bin.is_dir():
+            try:
+                if engine.binaries.is_dir() and not engine.binaries.is_symlink():
+                    shutil.rmtree(engine.binaries)
+                if not engine.binaries.exists():
+                    engine.binaries.symlink_to(vt_bin)
+            except OSError as exc:
+                _warn(f"{engine.label}: could not share binaries ({exc})")
+
+        for link, target, is_dir in engine.links():
+            try:
+                _relink(link, target, is_dir)
+            except OSError as exc:
+                _warn(f"{engine.label}: could not link {link} -> {target}: {exc}")
+
+    fixed = repair_cookies()
+    if fixed:
+        print(f"repaired {fixed} cookie file(s)", flush=True)
 
 
-def load_config() -> dict:
+def load_config(engine: Engine) -> dict:
     try:
-        with USER_CONFIG.open(encoding="utf-8") as fh:
+        with engine.config.open(encoding="utf-8") as fh:
             return yaml.safe_load(fh) or {}
     except (OSError, yaml.YAMLError):
         return {}
 
 
-def save_config(cfg: dict) -> None:
-    tmp = USER_CONFIG.with_suffix(".tmp")
+def save_config(engine: Engine, cfg: dict) -> None:
+    tmp = engine.config.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8") as fh:
         yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
-    tmp.replace(USER_CONFIG)
+    tmp.replace(engine.config)
 
 
 # --------------------------------------------------------------------------- #
@@ -327,6 +455,7 @@ def save_config(cfg: dict) -> None:
 @dataclass
 class Job:
     chat_id: int
+    engine: Engine
     args: list[str]
     title: str
     id: str = field(default_factory=lambda: format(int(time.time() * 1000) % 10 ** 8, "x"))
@@ -365,7 +494,7 @@ class Job:
 
 JOBS: dict[str, Job] = {}
 QUEUE: asyncio.Queue[Job] = asyncio.Queue()
-PENDING: dict[int, tuple[str, str]] = {}
+PENDING: dict[int, tuple[str, str, str]] = {}
 
 
 def render(job: Job) -> str:
@@ -380,7 +509,7 @@ def render(job: Job) -> str:
 
     lines = [
         f"🎬 <b>{html.escape(job.title)}</b>",
-        f"<code>{job.id}</code> · phase: <b>{job.phase}</b>",
+        f"<code>{job.id}</code> · {job.engine.label} · phase: <b>{job.phase}</b>",
         "",
         f"<code>{bar(pct)}</code> {pct:5.1f}%",
         f"{fmt_size(job.done)} / {fmt_size(job.total) if job.total else '?'}",
@@ -421,22 +550,25 @@ RE_M3U8 = re.compile(
 )
 RE_MUX = re.compile(r"Progress:\s*(\d+)%")
 RE_TQDM = re.compile(r"(\d+)%\|.*?\|\s*([\d.]+\w+)/([\d.]+\w+).*?([\d.]+\w+/s)")
+RE_PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
 
 
 async def poll_temp(job: Job) -> None:
     seen: dict[Path, int] = {}
+    root = job.engine.temp
     while job.proc is not None and job.proc.returncode is None:
-        for path in TEMP_DIR.rglob("*"):
-            if not path.is_file():
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            prev = seen.get(path, 0)
-            if size > prev:
-                job.done += size - prev
-                seen[path] = size
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                prev = seen.get(path, 0)
+                if size > prev:
+                    job.done += size - prev
+                    seen[path] = size
         await asyncio.sleep(1.0)
 
 
@@ -445,9 +577,9 @@ def consume(job: Job, line: str) -> None:
     if not clean:
         return
 
-    if "Downloading:" in clean:
+    if "Downloading:" in clean or "Downloading" in clean[:14]:
         job.phase = "download"
-    elif clean.startswith("Muxing tracks"):
+    elif clean.startswith("Muxing tracks") or "Muxing" in clean[:10]:
         job.phase = "mux"
         job.total, job.done = 100, 0
     elif "Decrypting" in clean:
@@ -484,26 +616,29 @@ async def notify(chat_id: int, text: str) -> int | None:
 
 
 async def run_job(job: Job) -> None:
+    engine = job.engine
     job.phase = "starting"
     job.status_id = await notify(
-        job.chat_id, f"🚀 starting <code>{job.id}</code>\n<code>{html.escape(' '.join(job.args))}</code>"
+        job.chat_id,
+        f"🚀 starting <code>{job.id}</code> on {engine.label}\n"
+        f"<code>{html.escape(' '.join(job.args))}</code>",
     )
     asyncio.create_task(pump_status(job))
 
-    if not VT_ENTRY.is_file() or not VT_PY.is_file():
+    if not engine.installed:
         job.phase = "failed"
-        job.tail.append(f"VT missing: {VT_ENTRY} / {VT_PY}")
+        job.tail.append(f"{engine.label} not installed: {engine.entry}")
         await finish(job)
         return
 
     env = os.environ.copy()
     env.update(HOME=str(DATA_DIR), PYTHONUNBUFFERED="1", TERM="dumb", CBGRAM_RUST_CORE="1")
-    env["PATH"] = f"{VT_BIN}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    env["PATH"] = f"{engine.binaries}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
 
     try:
         job.proc = await asyncio.create_subprocess_exec(
-            str(VT_PY), str(VT_ENTRY), "dl", *job.args,
-            cwd=str(VT_HOME), env=env,
+            *engine.argv0, *job.args,
+            cwd=str(engine.home), env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
     except Exception as exc:  # noqa: BLE001
@@ -531,7 +666,7 @@ async def run_job(job: Job) -> None:
         return
 
     job.files = sorted(
-        (p for p in DOWNLOAD_DIR.rglob("*") if p.is_file() and p.stat().st_mtime >= job.started - 5),
+        (p for p in engine.downloads.rglob("*") if p.is_file() and p.stat().st_mtime >= job.started - 5),
         key=lambda p: p.stat().st_mtime,
     )
     if not job.files:
@@ -548,7 +683,7 @@ async def run_job(job: Job) -> None:
 async def split_for_upload(job: Job, path: Path) -> list[Path]:
     if path.stat().st_size <= UPLOAD_LIMIT:
         return [path]
-    mkvmerge = VT_BIN / "mkvmerge"
+    mkvmerge = ENGINES["vt"].binaries / "mkvmerge"
     if not mkvmerge.is_file():
         return [path]
     outdir = path.parent / f"{path.stem}__parts"
@@ -580,7 +715,7 @@ async def deliver(job: Job) -> None:
             elapsed = time.time() - _m
             job.upload_speed = current / elapsed if elapsed > 0.4 else 0.0
 
-        caption = f"{path.name}\n{fmt_size(size)}"
+        caption = f"{path.name}\n{fmt_size(size)} · {job.engine.label}"
         if len(parts) > 1:
             caption = f"part {index}/{len(parts)} · {caption}"
         with contextlib.suppress(Exception):
@@ -618,33 +753,144 @@ async def worker() -> None:
 # cookie handling
 # --------------------------------------------------------------------------- #
 
-def cookie_path(service: str, profile: str) -> Path:
-    return COOKIE_ROOT / service.lower() / f"{profile}.txt"
+def cookie_dir(engine: Engine, service: str) -> Path:
+    return engine.cookie_root / (service.lower() if engine.lower_dirs else service)
 
 
-def validate_cookie(blob: bytes) -> tuple[bool, str]:
-    if not blob:
-        return False, "file is empty"
-    if len(blob) > 2 * 1024 * 1024:
-        return False, "file larger than 2 MiB"
-    text = blob.decode("utf-8", "replace")
-    if "Netscape HTTP Cookie File" not in text and "\t" not in text:
-        return False, "not a Netscape cookies.txt export (use 'Get cookies.txt LOCALLY')"
-    rows = [r for r in text.splitlines() if r.count("\t") >= 6 and not r.startswith("#")]
+def cookie_path(engine: Engine, service: str, profile: str) -> Path:
+    return cookie_dir(engine, service) / f"{profile}.txt"
+
+
+def _json_to_netscape(text: str) -> str | None:
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("cookies") or [data]
+    if not isinstance(data, list):
+        return None
+    rows = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        domain = str(item.get("domain") or "")
+        if not domain:
+            continue
+        expiry = item.get("expirationDate") or item.get("expires") or 0
+        try:
+            expiry = int(float(expiry)) or 2147483647
+        except (TypeError, ValueError):
+            expiry = 2147483647
+        rows.append("\t".join([
+            domain,
+            "TRUE" if domain.startswith(".") else "FALSE",
+            str(item.get("path") or "/"),
+            "TRUE" if item.get("secure") else "FALSE",
+            str(expiry),
+            str(item["name"]),
+            str(item.get("value") or ""),
+        ]))
+    return "\n".join(rows) if rows else None
+
+
+def normalize_cookie(blob: bytes) -> tuple[str | None, str]:
+    """Coerce whatever was uploaded into a file http.cookiejar will accept."""
+    text = blob.decode("utf-8", "replace").lstrip("\ufeff")
+
+    if text.lstrip()[:1] in "[{":
+        converted = _json_to_netscape(text)
+        if converted is None:
+            return None, "JSON export could not be read"
+        text = converted
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    rows: list[str] = []
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line or line.startswith(("# Netscape", "# HTTP Cookie", "# http")):
+            continue
+
+        http_only = line.startswith("#HttpOnly_")
+        if line.startswith("#") and not http_only:
+            continue
+        if http_only:
+            line = line[len("#HttpOnly_"):]
+
+        fields = line.split("\t") if "\t" in line else line.split()
+        if len(fields) < 7:
+            continue
+        if len(fields) > 7:
+            fields = fields[:6] + ["\t".join(fields[6:])]
+
+        domain, flag, path, secure, expiry, name, value = (f.strip() for f in fields)
+        if not domain or not name:
+            continue
+
+        try:
+            expiry = str(int(float(expiry)))
+        except (TypeError, ValueError):
+            expiry = "2147483647"
+
+        flag = "TRUE" if flag.upper() == "TRUE" else "FALSE"
+        secure = "TRUE" if secure.upper() == "TRUE" else "FALSE"
+        if not path:
+            path = "/"
+
+        prefix = "#HttpOnly_" if http_only else ""
+        rows.append("\t".join([prefix + domain, flag, path, secure, expiry, name, value]))
+
     if not rows:
-        return False, "no cookie rows found"
-    return True, f"{len(rows)} cookies"
+        return None, "no usable cookie rows"
+
+    return "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n", f"{len(rows)} cookies"
 
 
-def store_cookie(service: str, profile: str, blob: bytes) -> Path:
-    path = cookie_path(service, profile)
+def cookiejar_check(text: str) -> tuple[bool, str]:
+    """Load through the exact parser the engines use."""
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    probe = INBOX_DIR / f"check_{int(time.time() * 1000)}.txt"
+    probe.write_text(text, encoding="utf-8")
+    try:
+        jar = MozillaCookieJar(str(probe))
+        jar.load(ignore_discard=True, ignore_expires=True)
+        return True, f"{len(jar)} cookies parsed"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def store_cookie(engine: Engine, service: str, profile: str, text: str) -> Path:
+    path = cookie_path(engine, service, profile)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(blob)
-    mirror = COOKIE_ROOT / service / f"{profile}.txt"
-    if mirror.parent != path.parent:
-        mirror.parent.mkdir(parents=True, exist_ok=True)
-        mirror.write_bytes(blob)
+    path.write_text(text, encoding="utf-8")
+    if engine.lower_dirs:
+        mirror = engine.cookie_root / service / f"{profile}.txt"
+        if mirror.parent != path.parent:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            mirror.write_text(text, encoding="utf-8")
     return path
+
+
+def repair_cookies() -> int:
+    fixed = 0
+    for engine in ENGINES.values():
+        if not engine.cookie_root.is_dir():
+            continue
+        for path in engine.cookie_root.rglob("*.txt"):
+            try:
+                current = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if cookiejar_check(current)[0]:
+                continue
+            text, _ = normalize_cookie(current.encode("utf-8"))
+            if text and cookiejar_check(text)[0]:
+                path.write_text(text, encoding="utf-8")
+                fixed += 1
+    return fixed
 
 
 def service_keyboard() -> InlineKeyboardMarkup:
@@ -666,13 +912,16 @@ def service_keyboard() -> InlineKeyboardMarkup:
 COMMAND_SPECS = [
     ("start", "overview and status"),
     ("help", "full usage"),
-    ("dl", "download: /dl <vt args> <SERVICE> <id>"),
-    ("list", "list tracks only"),
-    ("keys", "fetch keys only"),
+    ("dl", "download on VT-PR: /dl <vt args> <SERVICE> <id>"),
+    ("fk", "download on Fuckdl"),
+    ("pv", "download on PlayVine"),
+    ("list", "list tracks on the default engine"),
+    ("keys", "fetch keys only on the default engine"),
+    ("engine", "show or set the default engine"),
     ("cookie", "upload cookies for a service"),
     ("cookies", "show stored cookie sets"),
     ("delcookie", "delete stored cookies"),
-    ("cfg", "show VT config"),
+    ("cfg", "show an engine config"),
     ("set", "set a config value"),
     ("jobs", "running and queued jobs"),
     ("cancel", "cancel a job"),
@@ -693,23 +942,31 @@ def guard(func):
     return wrapper
 
 
+def engine_summary() -> str:
+    lines = []
+    for engine in ENGINES.values():
+        state = "ready" if engine.installed else "missing"
+        cookies = sum(1 for _ in engine.cookie_root.rglob("*.txt")) if engine.cookie_root.is_dir() else 0
+        lines.append(f"{engine.label}: <b>{state}</b> · {cookies} cookie sets")
+    return "\n".join(lines)
+
+
 @app.on_message(filters.command("start") & filters.private)
 @guard
 async def cmd_start(client, message):
-    cfg = load_config()
-    cookies = sum(1 for _ in COOKIE_ROOT.rglob("*.txt"))
+    cfg = load_config(ENGINES["vt"])
     await message.reply_text(
-        "VT-PR bot online.\n\n"
-        f"tag <code>{html.escape(str(cfg.get('tag')))}</code> · decrypter "
-        f"<code>{html.escape(str(cfg.get('decrypter')))}</code> · cookie sets <b>{cookies}</b>\n"
-        f"queue {QUEUE.qsize()} · running {len(JOBS)}\n\n"
+        "Multi-engine downloader online.\n\n"
+        f"{engine_summary()}\n\n"
+        f"default engine <code>{read_default_engine()}</code> · queue {QUEUE.qsize()}\n"
+        f"tag <code>{html.escape(str(cfg.get('tag')))}</code>\n\n"
         "1. /cookie — upload a cookies.txt for the service\n"
-        "2. /dl -q 1080 AMZN <title id>\n\n"
+        "2. /dl -q 1080 AMZN <title id>  (or /fk, /pv)\n\n"
         "/help for the full flag list",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("cookies", callback_data="ui:cookies"),
             InlineKeyboardButton("jobs", callback_data="ui:jobs"),
-            InlineKeyboardButton("config", callback_data="ui:cfg"),
+            InlineKeyboardButton("engines", callback_data="ui:engines"),
         ]]),
     )
 
@@ -718,15 +975,18 @@ async def cmd_start(client, message):
 @guard
 async def cmd_help(client, message):
     await message.reply_text(
+        "<b>Engines</b>\n"
+        "/dl = VT-PR, /fk = Fuckdl, /pv = PlayVine.\n"
+        "/list and /keys use the default engine; /engine sets it.\n\n"
         "<b>Download</b>\n"
         "<code>/dl [-q 1080] [-r HDR] [-al en] [-sl all] [-w S01E01] [--proxy xx] SERVICE ID</code>\n"
-        "<code>/list ...</code> lists tracks, <code>/keys ...</code> only fetches keys.\n\n"
+        "Flags are passed through untouched, so each engine's own options work.\n\n"
         "<b>Cookies</b>\n"
         "<code>/cookie</code> then pick a service and send the .txt.\n"
-        "<code>/cookie AMZN profile2</code> targets a profile directly.\n"
+        "<code>/cookie AMZN default fk</code> targets one engine, profile and engine order free.\n"
         "Export from the service homepage with <i>Get cookies.txt LOCALLY</i>.\n\n"
         "<b>Config</b>\n"
-        "<code>/cfg</code> shows the file, <code>/set decrypter mp4decrypt</code> changes a key.\n\n"
+        "<code>/cfg vt</code> shows that engine's file, <code>/set vt tag MINE</code> changes a key.\n\n"
         "Speed and ETA update live while downloading and uploading."
     )
 
@@ -734,6 +994,24 @@ async def cmd_help(client, message):
 @app.on_message(filters.command("id") & filters.private)
 async def cmd_id(client, message):
     await message.reply_text(f"<code>{message.from_user.id}</code>")
+
+
+@app.on_message(filters.command("engine") & filters.private)
+@guard
+async def cmd_engine(client, message):
+    parts = message.text.split()[1:]
+    if not parts:
+        await message.reply_text(
+            f"default: <code>{read_default_engine()}</code>\n\n{engine_summary()}\n\n"
+            "set with /engine vt|fk|pv"
+        )
+        return
+    key = resolve_engine(parts[0])
+    if not key:
+        await message.reply_text("unknown engine, use vt, fk or pv")
+        return
+    write_default_engine(key)
+    await message.reply_text(f"default engine set to <b>{ENGINES[key].label}</b>")
 
 
 @app.on_message(filters.command("cookie") & filters.private)
@@ -749,19 +1027,29 @@ async def cmd_cookie(client, message):
         await message.reply_text(f"unknown service <code>{html.escape(parts[0])}</code>")
         return
     profile = parts[1] if len(parts) > 1 else "default"
-    PENDING[message.from_user.id] = (service, profile)
+    target = parts[2].lower() if len(parts) > 2 else "all"
+    if target != "all" and not resolve_engine(target):
+        await message.reply_text("engine must be all, vt, fk or pv")
+        return
+    PENDING[message.from_user.id] = (service, profile, target)
     await message.reply_text(
-        f"send the <code>cookies.txt</code> for <b>{service}</b> profile <code>{html.escape(profile)}</code>"
+        f"send the <code>cookies.txt</code> for <b>{service}</b> "
+        f"profile <code>{html.escape(profile)}</code> → {target}"
     )
 
 
 @app.on_message(filters.command("cookies") & filters.private)
 @guard
 async def cmd_cookies(client, message):
-    rows = [
-        f"<code>{html.escape(p.parent.name)}/{html.escape(p.stem)}</code> · {fmt_size(p.stat().st_size)}"
-        for p in sorted(COOKIE_ROOT.rglob("*.txt"))
-    ]
+    rows = []
+    for engine in ENGINES.values():
+        if not engine.cookie_root.is_dir():
+            continue
+        for path in sorted(engine.cookie_root.rglob("*.txt")):
+            rows.append(
+                f"{engine.label} · <code>{html.escape(path.parent.name)}/{html.escape(path.stem)}</code>"
+                f" · {fmt_size(path.stat().st_size)}"
+            )
     await message.reply_text("\n".join(rows) if rows else "no cookies stored yet — /cookie")
 
 
@@ -770,21 +1058,24 @@ async def cmd_cookies(client, message):
 async def cmd_delcookie(client, message):
     parts = message.text.split()[1:]
     if not parts:
-        await message.reply_text("usage: /delcookie SERVICE [profile]")
+        await message.reply_text("usage: /delcookie SERVICE [profile] [engine]")
         return
     service = resolve_service(parts[0])
     if not service:
         await message.reply_text("unknown service")
         return
-    target = COOKIE_ROOT / service.lower()
-    paths = (target / f"{parts[1]}.txt",) if len(parts) > 1 else tuple(target.glob("*.txt"))
+    profile = parts[1] if len(parts) > 1 else None
+    targets = [ENGINES[resolve_engine(parts[2])]] if len(parts) > 2 and resolve_engine(parts[2]) else list(ENGINES.values())
     removed = 0
-    for path in paths:
-        if path.is_file():
-            path.unlink()
-            removed += 1
-    with contextlib.suppress(OSError):
-        target.rmdir()
+    for engine in targets:
+        directory = cookie_dir(engine, service)
+        paths = (directory / f"{profile}.txt",) if profile else tuple(directory.glob("*.txt"))
+        for path in paths:
+            if path.is_file():
+                path.unlink()
+                removed += 1
+        with contextlib.suppress(OSError):
+            directory.rmdir()
     await message.reply_text(f"removed {removed} file(s)")
 
 
@@ -792,16 +1083,17 @@ async def cmd_delcookie(client, message):
 @guard
 async def on_document(client, message):
     pending = PENDING.pop(message.from_user.id, None)
-    service, profile = pending if pending else (None, "default")
+    service, profile, target = pending if pending else (None, "default", "all")
 
     caption = (message.caption or "").split()
     if caption and caption[0].lstrip("/!").lower() == "cookie":
         if len(caption) > 1:
             service = resolve_service(caption[1])
         profile = caption[2] if len(caption) > 2 else profile
+        target = caption[3].lower() if len(caption) > 3 else target
     if not service:
         await message.reply_text("which service is this for?", reply_markup=service_keyboard())
-        PENDING[message.from_user.id] = ("", profile)
+        PENDING[message.from_user.id] = ("", profile, target)
         return
 
     name = message.document.file_name or "cookies.txt"
@@ -815,47 +1107,78 @@ async def on_document(client, message):
     blob = tmp.read_bytes()
     tmp.unlink(missing_ok=True)
 
-    ok, detail = validate_cookie(blob)
-    if not ok:
-        PENDING[message.from_user.id] = (service, profile)
+    text, detail = normalize_cookie(blob)
+    if text is None:
+        PENDING[message.from_user.id] = (service, profile, target)
         await message.reply_text(f"rejected: {detail}")
         return
 
-    path = store_cookie(service, profile, blob)
+    ok, check = cookiejar_check(text)
+    if not ok:
+        PENDING[message.from_user.id] = (service, profile, target)
+        await message.reply_text(f"rejected, cookiejar would not load it: {check}")
+        return
+
+    engines = (
+        [ENGINES[resolve_engine(target)]]
+        if target != "all" and resolve_engine(target)
+        else [e for e in ENGINES.values() if e.installed]
+    )
+    saved = [f"<code>{html.escape(str(store_cookie(e, service, profile, text)))}</code>" for e in engines]
     await message.reply_text(
-        f"saved <b>{service}</b> / <code>{html.escape(profile)}</code> — {detail}\n"
-        f"<code>{html.escape(str(path))}</code>"
+        f"saved <b>{service}</b> / <code>{html.escape(profile)}</code> — {detail}, {check}\n"
+        + "\n".join(saved)
     )
 
 
-@app.on_message(filters.command(["dl", "list", "keys"]) & filters.private)
+@app.on_message(filters.command(["dl", "fk", "pv", "list", "keys", "fuckdl", "playvine"]) & filters.private)
 @guard
 async def cmd_download(client, message):
     command = message.command[0].lower()
     split = message.text.split(None, 1)
     raw = split[1] if len(split) > 1 else ""
+
+    if command in ("dl", "fk", "pv", "fuckdl", "playvine"):
+        key = resolve_engine(command) or "vt"
+        if raw:
+            first = raw.split(None, 1)
+            override = resolve_engine(first[0])
+            if override:
+                key = override
+                raw = first[1] if len(first) > 1 else ""
+    else:
+        key = read_default_engine()
+
     if not raw.strip():
-        await message.reply_text("usage: /dl [-q 1080] SERVICE ID")
+        await message.reply_text(f"usage: /{command} [-q 1080] SERVICE ID")
         return
     try:
         args = shlex.split(raw)
     except ValueError as exc:
         await message.reply_text(f"bad quoting: {exc}")
         return
+
     if command == "list":
         args.append("--list")
     elif command == "keys":
         args.append("--keys")
 
+    engine = ENGINES[key]
+    if not engine.installed:
+        await message.reply_text(f"{engine.label} is not installed in this image")
+        return
+
     service = next((resolve_service(a) for a in args if resolve_service(a)), None)
     job = Job(
         chat_id=message.chat.id,
+        engine=engine,
         args=args,
         title=f"{command.upper()} {service or '?'} · {' '.join(args)}",
     )
     await QUEUE.put(job)
     await message.reply_text(
-        f"queued <code>{job.id}</code> (position {QUEUE.qsize()})\n<code>{html.escape(' '.join(args))}</code>"
+        f"queued <code>{job.id}</code> on {engine.label} (position {QUEUE.qsize()})\n"
+        f"<code>{html.escape(' '.join(args))}</code>"
     )
 
 
@@ -866,7 +1189,7 @@ async def cmd_jobs(client, message):
         await message.reply_text(f"queue {QUEUE.qsize()} · nothing running")
         return
     lines = [
-        f"<code>{j.id}</code> {j.phase} {j.done * 100 // (j.total or 1)}% · {html.escape(j.title)}"
+        f"<code>{j.id}</code> {j.engine.key} {j.phase} {j.done * 100 // (j.total or 1)}% · {html.escape(j.title)}"
         for j in JOBS.values()
     ]
     await message.reply_text("\n".join(lines))
@@ -888,9 +1211,16 @@ async def cmd_cancel(client, message):
     await message.reply_text(f"cancelled {len(targets)} job(s)")
 
 
-def recent_files(limit: int = 15) -> list[Path]:
-    files = sorted(DOWNLOAD_DIR.rglob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return [p for p in files if p.is_file()][:limit]
+def recent_files(limit: int = 15) -> list[tuple[Engine, Path]]:
+    entries: list[tuple[Engine, Path]] = []
+    for engine in ENGINES.values():
+        if not engine.downloads.is_dir():
+            continue
+        for path in engine.downloads.rglob("*"):
+            if path.is_file():
+                entries.append((engine, path))
+    entries.sort(key=lambda pair: pair[1].stat().st_mtime, reverse=True)
+    return entries[:limit]
 
 
 @app.on_message(filters.command("files") & filters.private)
@@ -900,7 +1230,10 @@ async def cmd_files(client, message):
     if not files:
         await message.reply_text("downloads are empty")
         return
-    lines = [f"<code>{i}</code> {html.escape(p.name)} · {fmt_size(p.stat().st_size)}" for i, p in enumerate(files, 1)]
+    lines = [
+        f"<code>{i}</code> {engine.key} {html.escape(path.name)} · {fmt_size(path.stat().st_size)}"
+        for i, (engine, path) in enumerate(files, 1)
+    ]
     await message.reply_text("\n".join(lines) + "\n\n/send <code>&lt;n&gt;</code>")
 
 
@@ -912,8 +1245,8 @@ async def cmd_send(client, message):
     if not parts or not parts[0].isdigit() or not 1 <= int(parts[0]) <= len(files):
         await message.reply_text("usage: /send <n> from /files")
         return
-    path = files[int(parts[0]) - 1]
-    job = Job(chat_id=message.chat.id, args=[], title=f"resend {path.name}", files=[path])
+    engine, path = files[int(parts[0]) - 1]
+    job = Job(chat_id=message.chat.id, engine=engine, args=[], title=f"resend {path.name}", files=[path])
     JOBS[job.id] = job
     job.status_id = await notify(message.chat.id, f"uploading {html.escape(path.name)}")
     asyncio.create_task(pump_status(job))
@@ -925,37 +1258,53 @@ async def cmd_send(client, message):
 @app.on_message(filters.command("cfg") & filters.private)
 @guard
 async def cmd_cfg(client, message):
-    cfg = load_config()
+    parts = message.text.split()[1:]
+    key = resolve_engine(parts[0]) if parts else "vt"
+    if not key:
+        await message.reply_text("engine must be vt, fk or pv")
+        return
+    engine = ENGINES[key]
+    cfg = load_config(engine)
     subset = {k: cfg.get(k) for k in ("decrypter", "tag", "profiles", "cdm", "default_proxy_service")}
-    await message.reply_text(f"<code>{html.escape(yaml.safe_dump(subset, sort_keys=False))}</code>")
+    await message.reply_text(
+        f"{engine.label} · <code>{html.escape(str(engine.config))}</code>\n"
+        f"<code>{html.escape(yaml.safe_dump(subset, sort_keys=False))}</code>"
+    )
 
 
 @app.on_message(filters.command("set") & filters.private)
 @guard
 async def cmd_set(client, message):
-    parts = message.text.split(None, 2)
-    if len(parts) < 3:
-        await message.reply_text("usage: /set <key> <value>  (e.g. /set tag MINE)")
+    parts = message.text.split(None, 3)
+    if len(parts) < 4:
+        await message.reply_text("usage: /set <engine> <key> <value>  (e.g. /set vt tag MINE)")
         return
-    cfg = load_config()
-    cfg[parts[1]] = yaml.safe_load(parts[2])
-    save_config(cfg)
-    await message.reply_text(f"<code>{html.escape(parts[1])}</code> = <code>{html.escape(parts[2])}</code>")
+    key = resolve_engine(parts[1])
+    if not key:
+        await message.reply_text("engine must be vt, fk or pv")
+        return
+    engine = ENGINES[key]
+    cfg = load_config(engine)
+    cfg[parts[2]] = yaml.safe_load(parts[3])
+    save_config(engine, cfg)
+    await message.reply_text(
+        f"{engine.label} · <code>{html.escape(parts[2])}</code> = <code>{html.escape(parts[3])}</code>"
+    )
 
 
 @app.on_callback_query()
 async def on_callback(client, query):
     data = query.data or ""
     if data.startswith("ck:"):
-        PENDING[query.from_user.id] = (data[3:], "default")
+        PENDING[query.from_user.id] = (data[3:], "default", "all")
         with contextlib.suppress(Exception):
             await query.message.edit_text(f"send the <code>cookies.txt</code> for <b>{data[3:]}</b>")
     elif data == "ui:cookies":
         await query.message.reply_text("pick the service:", reply_markup=service_keyboard())
     elif data == "ui:jobs":
         await query.message.reply_text(f"queue {QUEUE.qsize()} · running {len(JOBS)}")
-    elif data == "ui:cfg":
-        await cmd_cfg(client, query.message)
+    elif data == "ui:engines":
+        await query.message.reply_text(engine_summary())
     with contextlib.suppress(Exception):
         await query.answer()
 
@@ -1035,8 +1384,8 @@ async def main() -> None:
     if not ALLOWED:
         _warn("ALLOWED_USERS is unset, anyone who finds the bot can use it")
     print(
-        f"config: data={DATA_DIR} vt={VT_HOME} py={VT_PY} "
-        f"allowed={'all' if not ALLOWED else len(ALLOWED)}",
+        f"config: data={DATA_DIR} allowed={'all' if not ALLOWED else len(ALLOWED)} "
+        f"engines={','.join(k for k, e in ENGINES.items() if e.installed) or 'none'}",
         flush=True,
     )
 
