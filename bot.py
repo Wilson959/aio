@@ -6,6 +6,7 @@ Multi-engine Telegram control bot for VT-PR, Fuckdl and PlayVine.
 - per-engine cookie upload (Netscape, normalized + parser-verified)
 - auth pre-flight per service, so a missing cookie is reported before queueing
 - engine-aware /dl passthrough to each repo's own CLI, sources untouched
+- crashed runs retry once on the next engine unless --no-fallback
 - live download speed / ETA from aria2c + N_m3u8DL-RE + mkvmerge + tqdm output
   and from each engine's temp byte growth, plus real upload speed / ETA
 - bot commands auto-registered on startup
@@ -141,7 +142,7 @@ ALLOWED = {int(x) for x in re.split(r"[,\s]+", _env("ALLOWED_USERS")) if x.isdig
 UPLOAD_LIMIT = 1900 * 1024 * 1024
 EDIT_EVERY = 2.5
 SPEED_WINDOW = 15.0
-TAIL_LINES = 7
+TAIL_LINES = 9
 MAX_CHAT = 3800
 
 app = Client(
@@ -155,6 +156,9 @@ app = Client(
 # --------------------------------------------------------------------------- #
 # engines
 # --------------------------------------------------------------------------- #
+
+ENGINE_ORDER = ["vt", "fk", "pv"]
+
 
 @dataclass(frozen=True)
 class Engine:
@@ -279,6 +283,18 @@ def resolve_engine(raw: str) -> str | None:
     return ENGINE_ALIASES.get(raw.strip().lower())
 
 
+def next_engine(current: str) -> Engine | None:
+    try:
+        start = ENGINE_ORDER.index(current) + 1
+    except ValueError:
+        start = 0
+    for key in ENGINE_ORDER[start:]:
+        engine = ENGINES.get(key)
+        if engine and engine.installed:
+            return engine
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # services
 # --------------------------------------------------------------------------- #
@@ -361,6 +377,88 @@ def allowed(user_id: int) -> bool:
 
 def truncate(text: str, limit: int = MAX_CHAT) -> str:
     return text if len(text) <= limit else text[: limit - 20] + "\n… (truncated)"
+
+
+VALUE_FLAGS = {"-q", "-r", "-v", "-a", "-w", "-al", "-sl", "-vb", "-ab", "-ac", "-p"}
+RANGE_MAP = {
+    "sdr": "SDR", "hdr": "HDR10", "hdr10": "HDR10", "hlg": "HLG",
+    "dv": "DV", "dvhdr": "DV+HDR", "dv+hdr": "DV+HDR", "hdr+dv": "DV+HDR",
+}
+QUALITY_OK = {"sd", "4k", "uhd", "2160", "1440", "1080", "720", "576", "540", "480", "360", "240"}
+CODEC_OK = {"h264", "avc", "h265", "hevc", "vp9", "av1"}
+WANTED_RE = re.compile(
+    r"(S\d{1,2}(-S?\d{1,2})?(E\d{1,4}(-S\d{1,2}E?\d{1,4})?)?)"
+    r"(,(S\d{1,2}(-S?\d{1,2})?(E\d{1,4}(-S\d{1,2}E?\d{1,4})?)?))*"
+)
+RE_EXC = re.compile(r"^(?:[\w.]+\.)?\w*(?:Error|Exception)\b:")
+
+
+class ArgError(Exception):
+    """Raised when an argument value cannot be salvaged."""
+
+
+def clean_token(token: str) -> str:
+    return token.strip().strip("[]()").strip()
+
+
+def sanitize_args(raw_args: list[str]) -> list[str]:
+    """Strip stray brackets, split glued flags and normalise enum values."""
+    tokens: list[str] = []
+    for item in raw_args:
+        token = clean_token(item)
+        if not token:
+            continue
+        if token.startswith("-") and "=" in token:
+            flag, _, value = token.partition("=")
+            tokens.extend([flag, clean_token(value)])
+            continue
+        expanded = False
+        for flag in VALUE_FLAGS:
+            if token.startswith(flag) and len(token) > len(flag):
+                tokens.extend([flag, clean_token(token[len(flag):])])
+                expanded = True
+                break
+        if not expanded:
+            tokens.append(token)
+
+    out: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+
+        if token in ("-r", "--range"):
+            if not nxt:
+                raise ArgError("-r needs a value: SDR, HDR10, HLG, DV, DV+HDR")
+            value = RANGE_MAP.get(nxt.lower().replace(" ", "").replace("_", "+"))
+            if not value:
+                raise ArgError(f"invalid range {nxt!r}; use SDR, HDR10, HLG, DV or DV+HDR")
+            out.extend([token, value])
+            index += 2
+            continue
+
+        if token in ("-q", "--quality"):
+            if not nxt or not (nxt.lower() in QUALITY_OK or nxt.isdigit()):
+                raise ArgError(f"invalid quality {nxt!r}; use a height such as 1080, or SD/4K")
+            out.extend([token, nxt])
+            index += 2
+            continue
+
+        if token in ("-v", "--vcodec") and nxt and nxt.lower() not in CODEC_OK:
+            raise ArgError(f"invalid video codec {nxt!r}; use H264, H265, VP9 or AV1")
+
+        if token in ("-w", "--wanted") and nxt:
+            wanted = nxt.upper().replace(" ", "")
+            if not WANTED_RE.fullmatch(wanted):
+                raise ArgError(f"invalid episode filter {nxt!r}; e.g. S01E01, S01-S03, S01E01-S02E03")
+            out.extend([token, wanted])
+            index += 2
+            continue
+
+        out.append(token)
+        index += 1
+
+    return out
 
 
 def read_default_engine() -> str:
@@ -508,6 +606,32 @@ def auth_hint(engine: Engine, service: str, profile: str = "default") -> str:
     )
 
 
+def is_crash(job: Job) -> bool:
+    for line in job.tail:
+        stripped = line.strip()
+        if stripped.startswith("Traceback (most recent call last)"):
+            return True
+        if RE_EXC.match(stripped):
+            return True
+    return False
+
+
+def diagnose(job: Job) -> str | None:
+    text = "\n".join(job.tail)
+    checks = (
+        ("KeyError: 'episodeList'", "page has no episodeList — movie or regional detail page"),
+        ("has no cookies or credentials", f"auth missing, run /cookie {job.service or 'SERVICE'} default {job.engine.key}"),
+        ("Unable to get title", "the service rejected that title id"),
+        ("No content keys", "the CDM returned no keys"),
+        ("Unable to find", "a required binary is missing from binaries/"),
+        ("TooManyDevices", "Amazon device limit, reprovision the CDM"),
+    )
+    for needle, hint in checks:
+        if needle in text:
+            return f"why: {hint}"
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # job model
 # --------------------------------------------------------------------------- #
@@ -519,6 +643,8 @@ class Job:
     args: list[str]
     title: str
     service: str = ""
+    tried: set[str] = field(default_factory=set)
+    allow_fallback: bool = True
     id: str = field(default_factory=lambda: format(int(time.time() * 1000) % 10 ** 8, "x"))
     phase: str = "queued"
     total: int = 0
@@ -675,6 +801,23 @@ async def notify(chat_id: int, text: str) -> int | None:
     return None
 
 
+async def requeue(job: Job, engine: Engine) -> None:
+    follow = Job(
+        chat_id=job.chat_id,
+        engine=engine,
+        args=list(job.args),
+        title=job.title,
+        service=job.service,
+        tried=job.tried | {job.engine.key},
+        allow_fallback=job.allow_fallback,
+    )
+    await QUEUE.put(follow)
+    await notify(
+        job.chat_id,
+        f"↪ {job.engine.label} crashed, retrying on {engine.label} (<code>{follow.id}</code>)",
+    )
+
+
 async def run_job(job: Job) -> None:
     engine = job.engine
     job.phase = "starting"
@@ -719,11 +862,20 @@ async def run_job(job: Job) -> None:
         job.phase = "cancelled"
         await finish(job)
         return
+
     if job.proc.returncode != 0:
         job.phase = "failed"
         job.tail.append(f"exit code {job.proc.returncode}")
-        if job.service and any("no cookies or credentials" in line for line in job.tail):
-            job.tail.append(f"fix: /cookie {job.service} default {engine.key}")
+        hint = diagnose(job)
+        if hint:
+            job.tail.append(hint)
+
+        fallback = next_engine(engine.key) if job.allow_fallback and is_crash(job) else None
+        if fallback and fallback.key not in job.tried:
+            await finish(job)
+            await requeue(job, fallback)
+            return
+
         await finish(job)
         return
 
@@ -1041,9 +1193,11 @@ async def cmd_help(client, message):
         "/dl = VT-PR, /fk = Fuckdl, /pv = PlayVine.\n"
         "/list and /keys use the default engine; /engine sets it.\n\n"
         "<b>Download</b>\n"
-        "<code>/dl [-q 1080] [-r HDR] [-al en] [-sl all] [-w S01E01] [--proxy xx] SERVICE ID</code>\n"
+        "<code>/dl [-q 1080] [-r HDR10] [-al en] [-sl all] [-w S01E01] [--proxy xx] SERVICE ID</code>\n"
         "Flags are passed through untouched, so each engine's own options work.\n"
         "Services that need auth are checked first; add <code>--force</code> to skip that.\n\n"
+        "<b>Crashes</b>\n"
+        "A crashed run is retried once on the next engine. <code>--no-fallback</code> disables that.\n\n"
         "<b>Cookies</b>\n"
         "<code>/cookie</code> then pick a service and send the .txt.\n"
         "<code>/cookie AMZN default fk</code> targets one engine.\n"
@@ -1214,13 +1368,17 @@ async def cmd_download(client, message):
         await message.reply_text(f"usage: /{command} [-q 1080] SERVICE ID")
         return
     try:
-        args = shlex.split(raw)
+        args = sanitize_args(shlex.split(raw))
     except ValueError as exc:
         await message.reply_text(f"bad quoting: {exc}")
         return
+    except ArgError as exc:
+        await message.reply_text(html.escape(str(exc)))
+        return
 
+    allow_fallback = not any(a in ("--no-fallback", "-nf") for a in args)
     force = any(a in ("--force", "-force") for a in args)
-    args = [a for a in args if a not in ("--force", "-force")]
+    args = [a for a in args if a not in ("--no-fallback", "-nf", "--force", "-force")]
 
     if command == "list":
         args.append("--list")
@@ -1249,6 +1407,7 @@ async def cmd_download(client, message):
         args=args,
         title=f"{command.upper()} {service or '?'} · {' '.join(args)}",
         service=service or "",
+        allow_fallback=allow_fallback,
     )
     await QUEUE.put(job)
     await message.reply_text(
